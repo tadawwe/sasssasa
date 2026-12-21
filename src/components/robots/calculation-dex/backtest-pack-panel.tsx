@@ -1,0 +1,2022 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { format } from 'date-fns';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Progress } from '@/components/ui/progress';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Switch } from '@/components/ui/switch';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { useDeriv } from '@/components/deriv-provider';
+import { getDerivVolatilityLimits } from '@/lib/backtest-pack';
+import {
+  BACKTEST_STRATEGIES,
+  type BacktestAnalysisProgress,
+  type BacktestConfig,
+  type BacktestRecoveryMode,
+  type BacktestRunnerState,
+  type BacktestStrategyId,
+  computeBacktestAiGaps,
+  createInitialBacktestState,
+  runFullBacktestAnalysisAsync,
+  stepBacktestRunner,
+} from '@/lib/backtest-engine';
+import { getMarketPrecision } from '@/lib/simulation-engine';
+import {
+  Archive,
+  BarChart3,
+  CheckCircle2,
+  Database,
+  Download,
+  FastForward,
+  FlaskConical,
+  Gauge,
+  History,
+  Loader2,
+  Minus,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  StepForward,
+  Trash2,
+  TrendingDown,
+  TrendingUp,
+  X,
+} from 'lucide-react';
+import { cn } from '@/lib/utils';
+
+interface BacktestPackPanelProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+const SPEED_PRESETS = [1, 2, 5, 15, 50, 200, 500];
+const DAY_PRESETS = [1, 2, 3, 7];
+
+function formatTradeType(type: string, barrier?: number): string {
+  switch (type) {
+    case 'even':
+      return 'EVEN';
+    case 'odd':
+      return 'ODD';
+    case 'over':
+      return `OVER ${barrier ?? 4}`;
+    case 'under':
+      return `UNDER ${barrier ?? 5}`;
+    case 'match':
+      return `MATCH ${barrier ?? 0}`;
+    default:
+      return String(type).toUpperCase();
+  }
+}
+
+export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps) {
+  const {
+    selectedSymbol,
+    markets,
+    authState,
+    strategyParams,
+    executionSettings,
+    isHunterEnabled,
+    getContractYield,
+    backtestPack,
+    backtestSyncProgress,
+    backtestAppendLive,
+    setBacktestAppendLive,
+    syncBacktestPack,
+    syncBacktestPackByCount,
+    cancelBacktestSync,
+    clearBacktestPack,
+    applyBacktestPatternsToDex,
+  } = useDeriv();
+
+  const activeMarket = markets.find((m) => m.symbol === selectedSymbol);
+  const limitInfo = useMemo(
+    () => getDerivVolatilityLimits(selectedSymbol, activeMarket?.display_name),
+    [selectedSymbol, activeMarket?.display_name]
+  );
+
+  const [loadMode, setLoadMode] = useState<'days' | 'count'>('days');
+  const [daysInput, setDaysInput] = useState<string>('1');
+  const [countInput, setCountInput] = useState<string>('1000');
+
+  const initialBalanceDefault = useMemo(() => {
+    const bal = authState.balance ?? 0;
+    return bal >= 10 ? Math.round(bal * 100) / 100 : 1000;
+  }, [authState.balance]);
+
+  const parseIntClamped = useCallback(
+    (raw: string | undefined, fallback: number, min: number, max: number): number => {
+      const parsed = parseInt(raw ?? '', 10);
+      const base = Number.isFinite(parsed) ? parsed : fallback;
+      return Math.max(min, Math.min(max, base));
+    },
+    []
+  );
+
+  const buildConfigFromLive = useCallback(
+    (
+      strategyOverride?: BacktestStrategyId,
+      prevConfig?: BacktestConfig
+    ): BacktestConfig => {
+      const strategy: BacktestStrategyId =
+        strategyOverride ??
+        (strategyParams.dexAnalysisMode === 'over_under'
+          ? 'dex_over_under'
+          : 'dex_even_odd');
+      const useAiOverBarrier =
+        strategy === 'ai_trade' || strategy === 'over_under_dominance';
+      const overBarrierRaw = useAiOverBarrier
+        ? strategyParams.overBarrier ?? '4'
+        : strategyParams.dexBarrier ?? '4';
+
+      const stakeParsed = parseFloat(executionSettings.stake || '0.35');
+      const tpParsed = parseFloat(executionSettings.takeProfit || '10');
+      const slParsed = parseFloat(executionSettings.stopLoss || '50');
+      const mtgParsed = parseFloat(executionSettings.martingale || '2.1');
+
+      return {
+        strategy,
+        speedLimit: prevConfig?.speedLimit ?? 5,
+        initialBalance: prevConfig?.initialBalance ?? initialBalanceDefault,
+        stake: Number.isFinite(stakeParsed) && stakeParsed >= 0.35 ? stakeParsed : 0.35,
+        takeProfit: Number.isFinite(tpParsed) && tpParsed >= 0 ? tpParsed : 0,
+        stopLoss: Number.isFinite(slParsed) && slParsed >= 0 ? slParsed : 0,
+        recoveryMode: executionSettings.isRatioRecoveryEnabled
+          ? 'ratio_recovery'
+          : executionSettings.isAutoMartingaleEnabled
+          ? 'auto_martingale'
+          : 'standard',
+        martingaleMultiplier: Number.isFinite(mtgParsed) && mtgParsed >= 1 ? mtgParsed : 2.1,
+        maxMartingale: parseIntClamped(executionSettings.maxMartingale, 0, 0, 50),
+        maxMartingaleAction: executionSettings.maxMartingaleAction || 'reset',
+        isHunterEnabled: Boolean(isHunterEnabled),
+        isHunterCountEnabled: Boolean(executionSettings.isHunterCountEnabled),
+        hunterCountLimit: parseIntClamped(executionSettings.hunterCount, 3, 1, 20),
+        isVirtualShiftsEnabled: Boolean(executionSettings.isVirtualShiftsEnabled),
+        virtualShiftsThreshold: parseIntClamped(executionSettings.virtualShifts, 2, 1, 20),
+        barrier: parseIntClamped(overBarrierRaw, 4, 0, 8),
+        underBarrier: parseIntClamped(strategyParams.underBarrier, 5, 1, 9),
+        matchDigit: parseIntClamped(strategyParams.matchDigit, 0, 0, 9),
+        dexTickCount: parseIntClamped(strategyParams.dexTickCount, 1000, 50, 5000),
+        dexPatternMinLen: parseIntClamped(strategyParams.dexPatternMinLen, 2, 2, 7),
+        dexPatternMaxLen: parseIntClamped(strategyParams.dexPatternMaxLen, 4, 2, 8),
+        streakTarget: parseIntClamped(strategyParams.dexTargetStreak, 3, 2, 10),
+        aiScannerMode: strategyParams.aiScannerMode || 'over_under',
+        aiTickSample: parseIntClamped(executionSettings.tickSample, 20, 1, 5000),
+        aiMissingDigitsCount: parseIntClamped(strategyParams.aiMissingDigitsCount, 3, 1, 9),
+        ratioConsecutivesToSwitch: parseIntClamped(
+          executionSettings.ratioConsecutivesToSwitch,
+          3,
+          1,
+          50
+        ),
+        ratioStepRecovery: parseIntClamped(executionSettings.ratioStepRecovery, 3, 1, 50),
+      };
+    },
+    [
+      strategyParams,
+      executionSettings,
+      isHunterEnabled,
+      initialBalanceDefault,
+      parseIntClamped,
+    ]
+  );
+
+  const [config, setConfig] = useState<BacktestConfig>(() => buildConfigFromLive());
+
+  const [runner, setRunner] = useState<BacktestRunnerState>(() =>
+    createInitialBacktestState(initialBalanceDefault)
+  );
+  const [isAnalyzingAll, setIsAnalyzingAll] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState<BacktestAnalysisProgress | null>(null);
+  const [visibleTradesLimit, setVisibleTradesLimit] = useState(200);
+  const cancelAnalysisRef = useRef(false);
+
+  // Refs allow smooth speed/strategy adjustments mid-replay without dropping ticks
+  const configRef = useRef(config);
+  configRef.current = config;
+
+  const packRef = useRef(backtestPack);
+  packRef.current = backtestPack;
+
+  const yieldResolverRef = useRef(getContractYield);
+  yieldResolverRef.current = getContractYield;
+
+  const appendLiveRef = useRef(backtestAppendLive);
+  appendLiveRef.current = backtestAppendLive;
+
+  // Reset runner cleanly ONLY when a brand new tick pack is loaded or cleared (NOT when live ticks append)
+  const packSignature = backtestPack
+    ? `${backtestPack.symbol}-${backtestPack.syncedAt}`
+    : 'none';
+  const prevPackSigRef = useRef<string>(packSignature);
+
+  useEffect(() => {
+    if (prevPackSigRef.current !== packSignature) {
+      prevPackSigRef.current = packSignature;
+      cancelAnalysisRef.current = true;
+      setIsAnalyzingAll(false);
+      setAnalysisProgress(null);
+      setVisibleTradesLimit(200);
+      setRunner(createInitialBacktestState(configRef.current.initialBalance));
+    }
+  }, [packSignature]);
+
+  // Pause replay and cancel any running full-pack analysis if dialog closes
+  useEffect(() => {
+    if (!open) {
+      cancelAnalysisRef.current = true;
+      setRunner((prev) => (prev.status === 'running' ? { ...prev, status: 'paused' } : prev));
+    }
+  }, [open]);
+
+  const parsedDays = useMemo(() => {
+    const num = parseFloat(daysInput);
+    if (!Number.isFinite(num) || num <= 0) return 1;
+    return Math.min(limitInfo.maxDays, Math.max(0.25, num));
+  }, [daysInput, limitInfo.maxDays]);
+
+  const parsedCount = useMemo(() => {
+    const num = parseInt(countInput, 10);
+    if (!Number.isFinite(num) || num <= 0) return 1000;
+    return Math.min(200000, Math.max(50, num));
+  }, [countInput]);
+
+  const estimatedTicks = loadMode === 'count' ? parsedCount : Math.round(parsedDays * limitInfo.ticksPerDay);
+
+  const handleLoadPack = async () => {
+    const loaded =
+      loadMode === 'count'
+        ? await syncBacktestPackByCount(parsedCount, selectedSymbol)
+        : await syncBacktestPack(parsedDays, selectedSymbol);
+    if (loaded) {
+      setRunner(createInitialBacktestState(config.initialBalance));
+    }
+  };
+
+  // Playback loop driven by config.speedLimit (ticks/sec)
+  useEffect(() => {
+    if (!open || runner.status !== 'running' || !packRef.current) return;
+
+    const speed = Math.max(1, Math.min(1000, config.speedLimit || 1));
+    const intervalMs = speed <= 20 ? Math.max(50, Math.round(1000 / speed)) : 50;
+    const batchSize = speed <= 20 ? 1 : Math.max(1, Math.round(speed / 20));
+
+    const timer = window.setInterval(() => {
+      const activePack = packRef.current;
+      if (!activePack) return;
+
+      setRunner((prev) => {
+        if (prev.status !== 'running') return prev;
+        if (prev.cursor >= activePack.tickCount) return prev;
+        let next = prev;
+        for (let i = 0; i < batchSize; i++) {
+          next = stepBacktestRunner(
+            next,
+            activePack,
+            configRef.current,
+            yieldResolverRef.current,
+            { waitForLiveTicks: appendLiveRef.current }
+          );
+          if (next.status !== 'running' || next.cursor >= activePack.tickCount) break;
+        }
+        return next;
+      });
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [open, runner.status, config.speedLimit]);
+
+  const handleTogglePlay = useCallback(() => {
+    if (!backtestPack || backtestPack.tickCount === 0) return;
+
+    setRunner((prev) => {
+      if (prev.status === 'running') {
+        return { ...prev, status: 'paused' };
+      }
+      const isHardStop =
+        prev.status === 'stopped_tp' ||
+        prev.status === 'stopped_sl' ||
+        prev.status === 'stopped_max_mtg' ||
+        prev.status === 'stopped_hunter';
+
+      if (isHardStop) {
+        const fresh = createInitialBacktestState(configRef.current.initialBalance);
+        return { ...fresh, status: 'running' };
+      }
+
+      if (prev.status === 'completed' || prev.cursor >= backtestPack.tickCount) {
+        if (appendLiveRef.current) {
+          return { ...prev, status: 'running', stopReason: null };
+        }
+        const fresh = createInitialBacktestState(configRef.current.initialBalance);
+        return { ...fresh, status: 'running' };
+      }
+
+      return { ...prev, status: 'running', stopReason: null };
+    });
+  }, [backtestPack]);
+
+  const handleStepOne = useCallback(() => {
+    if (!backtestPack || backtestPack.tickCount === 0) return;
+    setRunner((prev) => {
+      const paused = prev.status === 'running' ? { ...prev, status: 'paused' as const } : prev;
+      return stepBacktestRunner(paused, backtestPack, configRef.current, yieldResolverRef.current, {
+        waitForLiveTicks: appendLiveRef.current,
+      });
+    });
+  }, [backtestPack]);
+
+  const handleWarmup200 = useCallback(() => {
+    if (!backtestPack || backtestPack.tickCount === 0) return;
+    setRunner((prev) => {
+      let next = prev.status === 'running' ? { ...prev, status: 'paused' as const } : prev;
+      for (let i = 0; i < 200; i++) {
+        const stepped = stepBacktestRunner(
+          next,
+          backtestPack,
+          configRef.current,
+          yieldResolverRef.current
+        );
+        if (stepped === next) break;
+        next = stepped;
+        if (
+          next.status === 'completed' ||
+          next.status === 'stopped_tp' ||
+          next.status === 'stopped_sl' ||
+          next.status === 'stopped_max_mtg' ||
+          next.status === 'stopped_hunter'
+        ) {
+          break;
+        }
+      }
+      return next;
+    });
+  }, [backtestPack]);
+
+  const handleResetReplay = useCallback(() => {
+    cancelAnalysisRef.current = true;
+    setIsAnalyzingAll(false);
+    setAnalysisProgress(null);
+    setVisibleTradesLimit(200);
+    setRunner(createInitialBacktestState(configRef.current.initialBalance));
+  }, []);
+
+  const handleAnalyzeAll = useCallback(async () => {
+    const activePack = packRef.current;
+    if (!activePack || activePack.tickCount === 0) return;
+
+    if (isAnalyzingAll) {
+      cancelAnalysisRef.current = true;
+      return;
+    }
+
+    // Stop any live replay playback before running full-pack analysis
+    setRunner((prev) => (prev.status === 'running' ? { ...prev, status: 'paused' } : prev));
+    cancelAnalysisRef.current = false;
+    setIsAnalyzingAll(true);
+    setVisibleTradesLimit(200);
+    setAnalysisProgress({
+      processedTicks: 0,
+      totalTicks: activePack.tickCount,
+      percent: 0,
+      tradesFound: 0,
+    });
+
+    try {
+      const { state } = await runFullBacktestAnalysisAsync({
+        pack: activePack,
+        config: configRef.current,
+        payoutRatioResolver: yieldResolverRef.current,
+        onProgress: (p) => setAnalysisProgress(p),
+        shouldCancel: () => cancelAnalysisRef.current,
+      });
+      setRunner(state);
+    } finally {
+      setIsAnalyzingAll(false);
+      setAnalysisProgress(null);
+    }
+  }, [isAnalyzingAll]);
+
+  const handleSyncFromLive = useCallback(() => {
+    setConfig((prev) => buildConfigFromLive(prev.strategy, prev));
+  }, [buildConfigFromLive]);
+
+  const updateConfig = useCallback(<K extends keyof BacktestConfig>(key: K, value: BacktestConfig[K]) => {
+    setConfig((prev) => ({ ...prev, [key]: value }));
+  }, []);
+
+  const handleStrategyChange = useCallback(
+    (nextStrategy: BacktestStrategyId) => {
+      cancelAnalysisRef.current = true;
+      setIsAnalyzingAll(false);
+      setAnalysisProgress(null);
+      setConfig((prev) => {
+        const useAiOverBarrier =
+          nextStrategy === 'ai_trade' || nextStrategy === 'over_under_dominance';
+        const nextBarrier = useAiOverBarrier
+          ? parseIntClamped(strategyParams.overBarrier, prev.barrier, 0, 8)
+          : nextStrategy === 'dex_over_under'
+          ? parseIntClamped(strategyParams.dexBarrier, prev.barrier, 0, 8)
+          : prev.barrier;
+        return {
+          ...prev,
+          strategy: nextStrategy,
+          barrier: nextBarrier,
+        };
+      });
+      setRunner((prev) => ({
+        ...prev,
+        status: prev.status === 'running' ? 'paused' : prev.status,
+        discoveredPatterns: [],
+        lastPatternScanAtCursor: -1,
+      }));
+    },
+    [strategyParams.overBarrier, strategyParams.dexBarrier, parseIntClamped]
+  );
+
+  const precision = getMarketPrecision(backtestPack?.symbol || selectedSymbol);
+  const totalTrades = runner.wins + runner.losses;
+  const winRate = totalTrades > 0 ? (runner.wins / totalTrades) * 100 : 0;
+  const replayPercent =
+    backtestPack && backtestPack.tickCount > 0
+      ? Math.min(100, (runner.cursor / backtestPack.tickCount) * 100)
+      : 0;
+
+  const latestTick = runner.recentTicks[0] || null;
+  const totalReplayedDigits = runner.cursor;
+
+  const liveAiGaps = useMemo(() => {
+    if (!backtestPack || runner.cursor <= 0) {
+      return { over: [] as number[], under: [] as number[] };
+    }
+    return computeBacktestAiGaps(runner.cursor - 1, backtestPack, config);
+  }, [
+    backtestPack,
+    runner.cursor,
+    config.aiScannerMode,
+    config.aiTickSample,
+    config.barrier,
+    config.underBarrier,
+  ]);
+
+  const activeStrategyInfo = BACKTEST_STRATEGIES.find((s) => s.id === config.strategy);
+  const displayPayoutContract = useMemo(() => {
+    switch (config.strategy) {
+      case 'ai_trade':
+        if (config.aiScannerMode === 'even_odd') {
+          return {
+            label: 'EVEN / ODD',
+            ratio: getContractYield('even'),
+          };
+        }
+        return {
+          label: `OVER ${config.barrier} / UNDER ${config.underBarrier}`,
+          ratio: getContractYield('over', config.barrier),
+        };
+      case 'dex_over_under':
+      case 'over_under_dominance':
+        return {
+          label: `OVER ${config.barrier} / UNDER ${config.underBarrier}`,
+          ratio: getContractYield('over', config.barrier),
+        };
+      case 'digit_match':
+        return {
+          label: `MATCH ${config.matchDigit}`,
+          ratio: getContractYield('match', config.matchDigit),
+        };
+      default:
+        return {
+          label: 'EVEN / ODD',
+          ratio: getContractYield('even'),
+        };
+    }
+  }, [
+    config.strategy,
+    config.aiScannerMode,
+    config.barrier,
+    config.underBarrier,
+    config.matchDigit,
+    getContractYield,
+  ]);
+
+  const liveAddedTicks = backtestPack?.liveAddedTicks || 0;
+  const isWaitingForLive =
+    Boolean(backtestPack) &&
+    runner.status === 'running' &&
+    backtestAppendLive &&
+    runner.cursor >= (backtestPack?.tickCount || 0);
+
+  const statusLabel = (() => {
+    if (runner.status === 'stopped_tp') return { text: 'TP REACHED', tone: 'text-green-400' };
+    if (runner.status === 'stopped_sl') return { text: 'SL TRIGGERED', tone: 'text-red-400' };
+    if (runner.status === 'stopped_max_mtg') return { text: 'MAX MTG STOP', tone: 'text-amber-400' };
+    if (runner.status === 'stopped_hunter') return { text: 'HUNTER STOP', tone: 'text-amber-400' };
+    if (isWaitingForLive) return { text: 'WAITING LIVE', tone: 'text-primary' };
+    if (runner.status === 'completed') return { text: 'DAY COMPLETE', tone: 'text-green-400' };
+    if (runner.isVirtualShifted) return { text: 'VIRTUAL SHIFT', tone: 'text-orange-400' };
+    if (config.isHunterEnabled && runner.isHunterActive) {
+      return { text: 'HUNTER LIVE', tone: 'text-amber-400' };
+    }
+    if (runner.martingaleLevel > 0) {
+      return { text: `MTG LVL ${runner.martingaleLevel}`, tone: 'text-primary' };
+    }
+    if (runner.status === 'running') return { text: 'REPLAYING LIVE', tone: 'text-green-400' };
+    if (runner.status === 'paused') return { text: 'PAUSED', tone: 'text-muted-foreground' };
+    return { text: 'READY', tone: 'text-muted-foreground' };
+  })();
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-6xl w-[96vw] h-[92vh] p-0 overflow-hidden bg-card border-white/10 flex flex-col">
+        {/* Top Header + Day Tick Pack Loader */}
+        <DialogHeader className="px-5 py-3.5 border-b border-white/10 bg-background shrink-0">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pr-7">
+            <div>
+              <DialogTitle className="text-base font-bold tracking-tight flex items-center gap-2 text-foreground">
+                <FlaskConical className="w-4 h-4 text-primary shrink-0" />
+                Backtest Engine · Live Replay
+                <span className="text-xs font-code font-normal text-muted-foreground">
+                  {activeMarket?.display_name || selectedSymbol} ({selectedSymbol})
+                </span>
+              </DialogTitle>
+              <DialogDescription className="text-xs text-muted-foreground mt-0.5 font-code tabular-nums">
+                Deriv Limits: 1 tick / {limitInfo.intervalSeconds}s · {limitInfo.ticksPerDay.toLocaleString()} ticks/day · {limitInfo.maxTicksPerRequest.toLocaleString()} ticks/req · Max {limitInfo.derivRetentionDays}d{limitInfo.isOneSecond ? ' (3d rec.)' : ''}
+              </DialogDescription>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1 p-1 bg-card rounded-lg border border-white/10">
+                <button
+                  type="button"
+                  disabled={backtestSyncProgress.isSyncing}
+                  onClick={() => {
+                    setLoadMode('count');
+                    setCountInput('1000');
+                  }}
+                  className={cn(
+                    'px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0',
+                    loadMode === 'count'
+                      ? 'bg-primary text-primary-foreground'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-white/5',
+                    backtestSyncProgress.isSyncing && 'opacity-50 cursor-not-allowed'
+                  )}
+                >
+                  Last N
+                </button>
+                {DAY_PRESETS.map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    disabled={backtestSyncProgress.isSyncing}
+                    onClick={() => {
+                      setLoadMode('days');
+                      setDaysInput(String(d));
+                    }}
+                    className={cn(
+                      'px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0',
+                      loadMode === 'days' && daysInput === String(d)
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-white/5',
+                      backtestSyncProgress.isSyncing && 'opacity-50 cursor-not-allowed'
+                    )}
+                  >
+                    {d}d
+                  </button>
+                ))}
+              </div>
+
+              {loadMode === 'count' ? (
+                <Input
+                  type="number"
+                  aria-label="Number of latest ticks to load"
+                  min="50"
+                  max="200000"
+                  step="500"
+                  value={countInput}
+                  disabled={backtestSyncProgress.isSyncing}
+                  onChange={(e) => setCountInput(e.target.value)}
+                  className="w-24 h-9 font-code tabular-nums text-xs font-bold bg-card border-white/10"
+                />
+              ) : (
+                <Input
+                  type="number"
+                  aria-label="Days to load"
+                  min="0.25"
+                  max={limitInfo.maxDays}
+                  step="0.5"
+                  value={daysInput}
+                  disabled={backtestSyncProgress.isSyncing}
+                  onChange={(e) => setDaysInput(e.target.value)}
+                  className="w-20 h-9 font-code tabular-nums text-xs font-bold bg-card border-white/10"
+                />
+              )}
+
+              {backtestSyncProgress.isSyncing ? (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={cancelBacktestSync}
+                  className="h-9 px-3.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  <X className="w-3.5 h-3.5 mr-1.5" />
+                  Cancel
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={handleLoadPack}
+                  className="h-9 px-4 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5 mr-1.5" />
+                  {loadMode === 'count'
+                    ? `Load ${parsedCount.toLocaleString()} Ticks`
+                    : `Load ${parsedDays === 1 ? '1 Day' : `${parsedDays} Days`}`}
+                </Button>
+              )}
+
+              <div
+                className={cn(
+                  'flex items-center gap-2 h-9 px-3 rounded-md border transition-colors whitespace-nowrap shrink-0',
+                  backtestAppendLive
+                    ? 'border-green-500/40 bg-green-500/10'
+                    : 'border-white/10 bg-card'
+                )}
+                title="When enabled, live Deriv ticks keep appending to this pack in real time even while replaying"
+              >
+                <Label
+                  htmlFor="backtest-append-live"
+                  className={cn(
+                    'text-xs font-semibold cursor-pointer whitespace-nowrap',
+                    backtestAppendLive ? 'text-green-400' : 'text-muted-foreground'
+                  )}
+                >
+                  Add to Live Stream
+                </Label>
+                <Switch
+                  id="backtest-append-live"
+                  checked={backtestAppendLive}
+                  onCheckedChange={setBacktestAppendLive}
+                  className="h-4 w-8"
+                />
+              </div>
+
+              {backtestPack && !backtestSyncProgress.isSyncing && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={clearBacktestPack}
+                  title="Clear stored tick pack"
+                  className="h-9 px-2.5 text-xs font-semibold text-red-400 hover:text-red-300 hover:bg-red-500/10 whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {backtestSyncProgress.isSyncing && (
+            <div className="mt-3 pt-2.5 border-t border-white/5 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-code tabular-nums">
+                <span className="flex items-center gap-2 text-primary font-semibold">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  {backtestSyncProgress.statusMessage}
+                </span>
+                <span className="text-muted-foreground font-bold">
+                  {backtestSyncProgress.percent}% ({backtestSyncProgress.ticksCollected.toLocaleString()} / ~{backtestSyncProgress.estimatedTotalTicks.toLocaleString()} ticks)
+                </span>
+              </div>
+              <Progress value={backtestSyncProgress.percent} className="h-1.5" />
+            </div>
+          )}
+
+          {backtestSyncProgress.error && !backtestSyncProgress.isSyncing && (
+            <p className="mt-2 text-xs text-red-400 font-medium">{backtestSyncProgress.error}</p>
+          )}
+        </DialogHeader>
+
+        {/* Body */}
+        {!backtestPack ? (
+          <div className="flex-1 flex items-center justify-center p-8">
+            <div className="max-w-md text-center space-y-3 rounded-xl border border-dashed border-white/15 bg-background/50 p-8">
+              <Archive className="w-9 h-9 text-muted-foreground/60 mx-auto" />
+              <h3 className="text-sm font-bold text-foreground">
+                Load 1 Day of Historical Ticks to Start Backtest
+              </h3>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                Click <span className="text-foreground font-semibold">Load 1 Day</span> above to fetch ~
+                {estimatedTicks.toLocaleString()} historical ticks for{' '}
+                <span className="font-code text-primary">{selectedSymbol}</span> via WebSocket and
+                log every tick for live strategy replay.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <ScrollArea className="flex-1 overflow-y-auto">
+            <div className="p-4 md:p-5 space-y-4">
+              {/* Day Tick Log Strip + Performance KPIs */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+                <div className="rounded-lg border border-primary/25 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    {backtestPack.mode === 'count' ? 'Total Ticks' : 'Total Day Ticks'}
+                  </span>
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-sm font-code font-bold tabular-nums text-primary">
+                      {backtestPack.tickCount.toLocaleString()}
+                    </span>
+                    {liveAddedTicks > 0 && (
+                      <span className="text-[10px] font-code font-bold tabular-nums text-green-400">
+                        +{liveAddedTicks.toLocaleString()} live
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    Replayed Tick
+                  </span>
+                  <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                    {runner.cursor.toLocaleString()} / {backtestPack.tickCount.toLocaleString()}
+                  </span>
+                </div>
+
+                <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    Balance
+                  </span>
+                  <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                    ${runner.balance.toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    Net PnL
+                  </span>
+                  <span
+                    className={cn(
+                      'text-sm font-code font-bold tabular-nums',
+                      runner.netPnl > 0
+                        ? 'text-green-400'
+                        : runner.netPnl < 0
+                        ? 'text-red-400'
+                        : 'text-foreground'
+                    )}
+                  >
+                    {runner.netPnl > 0 ? '+' : ''}
+                    ${runner.netPnl.toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    Won / Lost
+                  </span>
+                  <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                    <span className="text-green-400">{runner.wins}</span>
+                    <span className="text-muted-foreground mx-1">/</span>
+                    <span className="text-red-400">{runner.losses}</span>
+                    <span className="text-[11px] text-muted-foreground ml-1">
+                      ({winRate.toFixed(0)}%)
+                    </span>
+                  </span>
+                </div>
+
+                <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    Max Stake
+                  </span>
+                  <span className="text-sm font-code font-bold tabular-nums text-amber-400">
+                    ${runner.maxStake.toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    Max Consec. Loss
+                  </span>
+                  <span className="text-sm font-code font-bold tabular-nums text-red-400">
+                    {runner.maxConsecutiveLosses}
+                    <span className="text-[11px] ml-1 opacity-80">
+                      (-${runner.maxConsecutiveLossAmount.toFixed(2)})
+                    </span>
+                  </span>
+                </div>
+
+                <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                    Status
+                  </span>
+                  <span className={cn('text-xs font-code font-bold uppercase', statusLabel.tone)}>
+                    {statusLabel.text}
+                  </span>
+                </div>
+              </div>
+
+              {/* Live Replay Tick Tape (mirrors live TickTape) */}
+              <div className="rounded-xl border border-white/10 bg-background/80 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-code tabular-nums">
+                    <Database className="w-3.5 h-3.5 text-primary shrink-0" />
+                    <span className="font-semibold text-foreground">
+                      {backtestPack.marketName} ({backtestPack.symbol})
+                    </span>
+                    <span className="text-muted-foreground">·</span>
+                    <span className="text-muted-foreground">
+                      {format(backtestPack.startEpoch * 1000, 'MMM d, HH:mm')} →{' '}
+                      {format(backtestPack.endEpoch * 1000, 'MMM d, HH:mm:ss')}{' '}
+                      <span className="text-primary font-semibold">
+                        {backtestPack.mode === 'count'
+                          ? `(Last ${(backtestPack.requestedCount || backtestPack.tickCount).toLocaleString()} + ${liveAddedTicks.toLocaleString()} live)`
+                          : `(${((backtestPack.endEpoch - backtestPack.startEpoch) / 3600).toFixed(1)}h / ${(backtestPack.daysRequested * 24).toFixed(0)}h${liveAddedTicks > 0 ? ` · +${liveAddedTicks.toLocaleString()} live` : ''})`}
+                      </span>
+                      {backtestAppendLive && (
+                        <span className="ml-2 text-green-400 font-semibold">
+                          · Live Append ON
+                        </span>
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-3 font-code tabular-nums text-xs">
+                    {latestTick ? (
+                      <>
+                        <span className="text-muted-foreground">
+                          Tick Time:{' '}
+                          <span className="text-foreground font-semibold">
+                            {format(latestTick.epoch * 1000, 'HH:mm:ss')}
+                          </span>
+                        </span>
+                        <span className="text-muted-foreground">
+                          Quote:{' '}
+                          <span className="text-foreground font-bold">
+                            {latestTick.quote.toFixed(precision)}
+                          </span>
+                        </span>
+                        <span className="text-muted-foreground">
+                          Digit:{' '}
+                          <span className="text-primary font-bold text-sm">{latestTick.digit}</span>
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-muted-foreground">Press Play or Step +1 to start replay</span>
+                    )}
+                  </div>
+                </div>
+
+                {runner.recentTicks.length === 0 ? (
+                  <div className="h-14 rounded-lg border border-dashed border-white/10 flex items-center justify-center text-xs text-muted-foreground">
+                    {backtestPack.tickCount.toLocaleString()} day ticks logged and ready — press Play to stream digits live
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-5 md:grid-cols-10 gap-1.5">
+                    {runner.recentTicks.slice(0, 10).map((t, i) => {
+                      const isUp =
+                        t.prevQuote !== undefined
+                          ? t.quote > t.prevQuote
+                            ? true
+                            : t.quote < t.prevQuote
+                            ? false
+                            : null
+                          : null;
+                      const formatted = t.quote.toFixed(precision);
+                      const decPart = formatted.split('.')[1] || '';
+
+                      return (
+                        <div
+                          key={`${t.index}-${t.epoch}`}
+                          className={cn(
+                            'h-14 rounded-lg border flex flex-col items-center justify-center transition-colors',
+                            i === 0 && 'ring-1 ring-primary/50',
+                            isUp === true
+                              ? 'bg-green-500/10 border-green-500/25 text-green-500'
+                              : isUp === false
+                              ? 'bg-red-500/10 border-red-500/25 text-red-500'
+                              : 'bg-white/5 border-white/10 text-muted-foreground'
+                          )}
+                        >
+                          <span className="leading-none mb-0.5">
+                            {isUp === true ? (
+                              <TrendingUp className="w-2.5 h-2.5" />
+                            ) : isUp === false ? (
+                              <TrendingDown className="w-2.5 h-2.5" />
+                            ) : (
+                              <Minus className="w-2.5 h-2.5" />
+                            )}
+                          </span>
+                          <span className="text-lg font-code font-bold leading-none tabular-nums">
+                            {t.digit}
+                          </span>
+                          <span className="text-[9px] opacity-65 mt-0.5 font-code tabular-nums">
+                            .{decPart}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <Progress value={replayPercent} className="h-1.5" />
+                  {runner.stopReason && (
+                    <p className="text-xs font-medium text-amber-400">{runner.stopReason}</p>
+                  )}
+                </div>
+              </div>
+
+              {/* Main 3-Column Live Workspace */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                {/* LEFT COLUMN: Rolling Digit Counts & Live Discovered Patterns */}
+                <div className="lg:col-span-3 space-y-4">
+                  <div className="rounded-xl border border-white/10 bg-background/70 p-3.5 space-y-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-foreground">Replayed Digits (0–9)</span>
+                      <span className="font-code tabular-nums text-muted-foreground">
+                        {totalReplayedDigits.toLocaleString()} ticks
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {runner.digitCounts.map((count, d) => {
+                        const pct = totalReplayedDigits > 0 ? (count / totalReplayedDigits) * 100 : 0;
+                        const highlight =
+                          config.strategy === 'dex_over_under' ||
+                          config.strategy === 'ai_trade' ||
+                          config.strategy === 'over_under_dominance'
+                            ? d > config.barrier
+                            : config.strategy === 'digit_match'
+                            ? d === config.matchDigit
+                            : d % 2 === 0;
+                        return (
+                          <div
+                            key={d}
+                            className={cn(
+                              'rounded-md border p-1.5 text-center',
+                              highlight
+                                ? 'border-primary/30 bg-primary/5'
+                                : 'border-white/10 bg-card/60'
+                            )}
+                          >
+                            <div className="text-xs font-code font-bold text-foreground">{d}</div>
+                            <div className="text-[10px] font-code tabular-nums text-muted-foreground">
+                              {pct.toFixed(1)}%
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {config.strategy === 'ai_trade' ? (
+                    <div className="rounded-xl border border-white/10 bg-background/70 p-3.5 space-y-3.5">
+                      <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                        <span className="text-xs font-semibold text-foreground">
+                          AI Trade Gap Scanner
+                        </span>
+                        <span className="text-[11px] font-code tabular-nums text-muted-foreground">
+                          {runner.cursor < config.aiTickSample
+                            ? `${runner.cursor}/${config.aiTickSample} ticks`
+                            : `Last ${config.aiTickSample} ticks`}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-green-400 uppercase flex items-center gap-1.5">
+                            <Search className="w-3 h-3" />
+                            {config.aiScannerMode === 'even_odd' ? 'Even' : 'Over'} Gap Analysis
+                          </span>
+                          <span className="text-[11px] font-code tabular-nums font-bold px-1.5 py-0.5 rounded border border-green-500/30 bg-green-500/10 text-green-400">
+                            MISSING: {liveAiGaps.over.length} / {config.aiMissingDigitsCount}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 min-h-9 p-2 bg-card/70 rounded-lg border border-white/10">
+                          {runner.cursor < config.aiTickSample ? (
+                            <span className="text-[11px] text-muted-foreground">
+                              Waiting for {config.aiTickSample}-tick window ({runner.cursor}/{config.aiTickSample})...
+                            </span>
+                          ) : liveAiGaps.over.length > 0 ? (
+                            liveAiGaps.over.map((d) => (
+                              <span
+                                key={d}
+                                className="w-6 h-6 rounded flex items-center justify-center bg-green-500/20 text-green-400 font-code font-bold text-xs border border-green-500/30 tabular-nums"
+                              >
+                                {d}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">
+                              No Gaps Detected...
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-red-400 uppercase flex items-center gap-1.5">
+                            <Search className="w-3 h-3" />
+                            {config.aiScannerMode === 'even_odd' ? 'Odd' : 'Under'} Gap Analysis
+                          </span>
+                          <span className="text-[11px] font-code tabular-nums font-bold px-1.5 py-0.5 rounded border border-red-500/30 bg-red-500/10 text-red-400">
+                            MISSING: {liveAiGaps.under.length} / {config.aiMissingDigitsCount}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 min-h-9 p-2 bg-card/70 rounded-lg border border-white/10">
+                          {runner.cursor < config.aiTickSample ? (
+                            <span className="text-[11px] text-muted-foreground">
+                              Waiting for {config.aiTickSample}-tick window ({runner.cursor}/{config.aiTickSample})...
+                            </span>
+                          ) : liveAiGaps.under.length > 0 ? (
+                            liveAiGaps.under.map((d) => (
+                              <span
+                                key={d}
+                                className="w-6 h-6 rounded flex items-center justify-center bg-red-500/20 text-red-400 font-code font-bold text-xs border border-red-500/30 tabular-nums"
+                              >
+                                {d}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">
+                              No Gaps Detected...
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-white/10 bg-background/70 overflow-hidden">
+                      <div className="px-3 py-2.5 border-b border-white/10 flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-foreground">
+                          Live Patterns
+                        </span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={runner.discoveredPatterns.length === 0}
+                          onClick={() =>
+                            applyBacktestPatternsToDex(
+                              runner.discoveredPatterns,
+                              runner.cursor
+                            )
+                          }
+                          className="h-6 px-2 text-[11px] font-semibold text-primary hover:text-primary whitespace-nowrap shrink-0"
+                        >
+                          <CheckCircle2 className="w-3 h-3 mr-1" />
+                          Load to Dex
+                        </Button>
+                      </div>
+
+                      <div className="max-h-[260px] overflow-y-auto">
+                        <Table>
+                          <TableHeader>
+                            <TableRow className="border-white/10 hover:bg-transparent">
+                              <TableHead className="text-[10px] h-7 px-2.5">Seq</TableHead>
+                              <TableHead className="text-[10px] h-7 px-2">Pick</TableHead>
+                              <TableHead className="text-[10px] h-7 px-2 text-right">Hits</TableHead>
+                              <TableHead className="text-[10px] h-7 px-2.5 text-right">Rate</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {runner.discoveredPatterns.length === 0 ? (
+                              <TableRow className="border-none">
+                                <TableCell
+                                  colSpan={4}
+                                  className="text-center py-8 text-[11px] text-muted-foreground"
+                                >
+                                  {config.strategy === 'dex_even_odd' ||
+                                  config.strategy === 'dex_over_under'
+                                    ? runner.cursor < 25
+                                      ? 'Collecting first 25 ticks...'
+                                      : 'Scanning sequences as ticks replay...'
+                                    : 'Rule-based strategy active'}
+                                </TableCell>
+                              </TableRow>
+                            ) : (
+                              runner.discoveredPatterns.slice(0, 10).map((pat) => (
+                                <TableRow key={pat.sequence} className="border-white/5 h-8">
+                                  <TableCell className="px-2.5 py-1 font-code text-xs font-bold tracking-wider text-foreground">
+                                    {pat.sequence}
+                                  </TableCell>
+                                  <TableCell className="px-2 py-1 font-code text-[11px] font-semibold text-primary">
+                                    {pat.bestOutcome}
+                                  </TableCell>
+                                  <TableCell className="px-2 py-1 text-right font-code tabular-nums text-[11px] text-muted-foreground">
+                                    {Math.floor(pat.occurrences)}
+                                  </TableCell>
+                                  <TableCell className="px-2.5 py-1 text-right font-code tabular-nums text-[11px] font-bold text-green-400">
+                                    {pat.confidence.toFixed(1)}%
+                                  </TableCell>
+                                </TableRow>
+                              ))
+                            )}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* CENTER COLUMN: Playback, Speed Limit, Strategy & Risk Controls */}
+                <div className="lg:col-span-5 space-y-4">
+                  {/* Playback & Speed Limit */}
+                  <div className="rounded-xl border border-white/10 bg-background/70 p-4 space-y-3.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        onClick={handleTogglePlay}
+                        disabled={isAnalyzingAll}
+                        className={cn(
+                          'h-9 px-4 text-xs font-semibold whitespace-nowrap shrink-0',
+                          runner.status === 'running'
+                            ? 'bg-amber-500 hover:bg-amber-600 text-black'
+                            : 'bg-primary hover:bg-primary/90 text-primary-foreground'
+                        )}
+                      >
+                        {runner.status === 'running' ? (
+                          <>
+                            <Pause className="w-3.5 h-3.5 mr-1.5" />
+                            Pause
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3.5 h-3.5 mr-1.5" />
+                            Play Live
+                          </>
+                        )}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant={isAnalyzingAll ? 'destructive' : 'secondary'}
+                        size="sm"
+                        onClick={handleAnalyzeAll}
+                        disabled={backtestPack.tickCount === 0}
+                        title="Run an exact full-pack analysis from tick 1 to the last tick and generate the complete trade history"
+                        className="h-9 px-3.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        {isAnalyzingAll ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                            Cancel ({analysisProgress?.percent ?? 0}%)
+                          </>
+                        ) : (
+                          <>
+                            <BarChart3 className="w-3.5 h-3.5 mr-1.5" />
+                            Analyze All
+                          </>
+                        )}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleStepOne}
+                        disabled={isAnalyzingAll || runner.cursor >= backtestPack.tickCount}
+                        className="h-9 px-3 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        <StepForward className="w-3.5 h-3.5 mr-1" />
+                        Step +1
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleWarmup200}
+                        disabled={isAnalyzingAll || runner.cursor >= backtestPack.tickCount}
+                        title="Advance 200 ticks immediately to populate pattern discovery"
+                        className="h-9 px-3 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        <FastForward className="w-3.5 h-3.5 mr-1" />
+                        Warmup +200
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={handleResetReplay}
+                        className="h-9 px-3 text-xs font-semibold text-muted-foreground hover:text-foreground whitespace-nowrap shrink-0 ml-auto"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 mr-1" />
+                        Reset
+                      </Button>
+                    </div>
+
+                    {isAnalyzingAll && analysisProgress && (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="flex items-center justify-between text-[11px] font-code tabular-nums">
+                          <span className="text-primary font-semibold">
+                            Analyzing {analysisProgress.processedTicks.toLocaleString()} /{' '}
+                            {analysisProgress.totalTicks.toLocaleString()} ticks…
+                          </span>
+                          <span className="text-muted-foreground font-semibold">
+                            {analysisProgress.percent}% · {analysisProgress.tradesFound.toLocaleString()} trades
+                          </span>
+                        </div>
+                        <Progress value={analysisProgress.percent} className="h-1.5" />
+                      </div>
+                    )}
+
+                    <div className="pt-2.5 border-t border-white/5 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <Label
+                          htmlFor="backtest-speed-limit"
+                          className="flex items-center gap-1.5 font-semibold text-foreground"
+                        >
+                          <Gauge className="w-3.5 h-3.5 text-primary" />
+                          Speed Limit (ticks/sec)
+                        </Label>
+                        <span className="font-code tabular-nums text-primary font-bold">
+                          {config.speedLimit} ticks/s
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {SPEED_PRESETS.map((spd) => (
+                          <button
+                            key={spd}
+                            type="button"
+                            onClick={() => updateConfig('speedLimit', spd)}
+                            className={cn(
+                              'px-2 py-1 text-[11px] font-code font-semibold rounded border transition-colors whitespace-nowrap shrink-0',
+                              config.speedLimit === spd
+                                ? 'bg-primary text-primary-foreground border-primary'
+                                : 'bg-card border-white/10 text-muted-foreground hover:text-foreground'
+                            )}
+                          >
+                            {spd}/s
+                          </button>
+                        ))}
+                        <Input
+                          id="backtest-speed-limit"
+                          type="number"
+                          min="1"
+                          max="1000"
+                          value={config.speedLimit}
+                          onChange={(e) => {
+                            const val = Math.max(1, Math.min(1000, parseInt(e.target.value || '1', 10) || 1));
+                            updateConfig('speedLimit', val);
+                          }}
+                          className="w-20 h-7 text-xs font-code tabular-nums font-bold bg-card border-white/10 ml-auto"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Strategy Selection & Parameters */}
+                  <div className="rounded-xl border border-white/10 bg-background/70 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Label className="text-xs font-semibold text-foreground">
+                          Strategy Engine
+                        </Label>
+                        <button
+                          type="button"
+                          onClick={handleSyncFromLive}
+                          title="Copy current Live trade parameters, barriers, risk & Hunter settings into Backtest"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded border border-white/10 bg-card hover:bg-white/5 text-muted-foreground hover:text-foreground whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          Sync Live
+                        </button>
+                      </div>
+                      <span className="text-[11px] font-code tabular-nums text-green-400 font-semibold">
+                        {displayPayoutContract.label} · +{(displayPayoutContract.ratio * 100).toFixed(1)}%
+                      </span>
+                    </div>
+
+                    <Select
+                      value={config.strategy}
+                      onValueChange={(v) => handleStrategyChange(v as BacktestStrategyId)}
+                    >
+                      <SelectTrigger className="h-9 text-xs font-semibold bg-card border-white/10">
+                        <SelectValue placeholder="Choose strategy" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {BACKTEST_STRATEGIES.map((st) => (
+                          <SelectItem key={st.id} value={st.id} className="text-xs">
+                            {st.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+
+                    {activeStrategyInfo && (
+                      <p className="text-[11px] text-muted-foreground leading-snug">
+                        {activeStrategyInfo.description}
+                      </p>
+                    )}
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
+                      {config.strategy === 'ai_trade' && (
+                        <>
+                          <div className="space-y-1 sm:col-span-1">
+                            <Label className="text-[10px] text-muted-foreground">Scanner Mode</Label>
+                            <Select
+                              value={config.aiScannerMode}
+                              onValueChange={(v) =>
+                                updateConfig('aiScannerMode', v as 'over_under' | 'even_odd')
+                              }
+                            >
+                              <SelectTrigger className="h-8 text-xs bg-card border-white/10">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="over_under" className="text-xs">
+                                  Over / Under
+                                </SelectItem>
+                                <SelectItem value="even_odd" className="text-xs">
+                                  Even / Odd
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">
+                              Analysis Window
+                            </Label>
+                            <Input
+                              type="number"
+                              min="1"
+                              max="5000"
+                              value={config.aiTickSample}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'aiTickSample',
+                                  parseIntClamped(e.target.value, 20, 1, 5000)
+                                )
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">
+                              Missing Target
+                            </Label>
+                            <Input
+                              type="number"
+                              min="1"
+                              max="9"
+                              value={config.aiMissingDigitsCount}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'aiMissingDigitsCount',
+                                  Math.max(1, Math.min(9, parseInt(e.target.value || '3', 10) || 1))
+                                )
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+                        </>
+                      )}
+
+                      {(config.strategy === 'dex_over_under' ||
+                        (config.strategy === 'ai_trade' && config.aiScannerMode === 'over_under') ||
+                        config.strategy === 'over_under_dominance') && (
+                        <div className="space-y-1">
+                          <Label className="text-[10px] text-muted-foreground">Over Barrier</Label>
+                          <Input
+                            type="number"
+                            min="0"
+                            max="8"
+                            value={config.barrier}
+                            onChange={(e) =>
+                              updateConfig(
+                                'barrier',
+                                parseIntClamped(e.target.value, 4, 0, 8)
+                              )
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+                      )}
+
+                      {((config.strategy === 'ai_trade' && config.aiScannerMode === 'over_under') ||
+                        config.strategy === 'over_under_dominance') && (
+                        <div className="space-y-1">
+                          <Label className="text-[10px] text-muted-foreground">Under Barrier</Label>
+                          <Input
+                            type="number"
+                            min="1"
+                            max="9"
+                            value={config.underBarrier}
+                            onChange={(e) =>
+                              updateConfig(
+                                'underBarrier',
+                                Math.max(1, Math.min(9, parseInt(e.target.value || '5', 10) || 1))
+                              )
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+                      )}
+
+                      {config.strategy === 'digit_match' && (
+                        <div className="space-y-1">
+                          <Label className="text-[10px] text-muted-foreground">Match Digit</Label>
+                          <Input
+                            type="number"
+                            min="0"
+                            max="9"
+                            value={config.matchDigit}
+                            onChange={(e) =>
+                              updateConfig(
+                                'matchDigit',
+                                Math.max(0, Math.min(9, parseInt(e.target.value || '0', 10) || 0))
+                              )
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+                      )}
+
+                      {config.strategy === 'continuity' && (
+                        <div className="space-y-1">
+                          <Label className="text-[10px] text-muted-foreground">
+                            Streak Length
+                          </Label>
+                          <Input
+                            type="number"
+                            min="2"
+                            max="10"
+                            value={config.streakTarget}
+                            onChange={(e) =>
+                              updateConfig(
+                                'streakTarget',
+                                Math.max(2, Math.min(10, parseInt(e.target.value || '3', 10) || 2))
+                              )
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+                      )}
+
+                      {(config.strategy === 'dex_even_odd' ||
+                        config.strategy === 'dex_over_under') && (
+                        <>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">Sample Window</Label>
+                            <Input
+                              type="number"
+                              min="50"
+                              max="5000"
+                              step="50"
+                              value={config.dexTickCount}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'dexTickCount',
+                                  Math.max(
+                                    50,
+                                    Math.min(5000, parseInt(e.target.value || '1000', 10) || 50)
+                                  )
+                                )
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">Pattern Min</Label>
+                            <Input
+                              type="number"
+                              min="2"
+                              max="7"
+                              value={config.dexPatternMinLen}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'dexPatternMinLen',
+                                  Math.max(2, Math.min(7, parseInt(e.target.value || '2', 10) || 2))
+                                )
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">Pattern Max</Label>
+                            <Input
+                              type="number"
+                              min="2"
+                              max="8"
+                              value={config.dexPatternMaxLen}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'dexPatternMaxLen',
+                                  Math.max(
+                                    config.dexPatternMinLen,
+                                    Math.min(8, parseInt(e.target.value || '4', 10) || 4)
+                                  )
+                                )
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Risk, Recovery & Execution Controls */}
+                  <div className="rounded-xl border border-white/10 bg-background/70 p-4 space-y-3">
+                    <span className="text-xs font-semibold text-foreground block">
+                      Risk &amp; Recovery Settings
+                    </span>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Balance ($)</Label>
+                        <Input
+                          type="number"
+                          min="10"
+                          step="10"
+                          value={config.initialBalance}
+                          onChange={(e) =>
+                            updateConfig(
+                              'initialBalance',
+                              Math.max(10, parseFloat(e.target.value || '1000') || 10)
+                            )
+                          }
+                          className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Stake ($)</Label>
+                        <Input
+                          type="number"
+                          min="0.35"
+                          step="0.05"
+                          value={config.stake}
+                          onChange={(e) =>
+                            updateConfig(
+                              'stake',
+                              Math.max(0.35, parseFloat(e.target.value || '0.35') || 0.35)
+                            )
+                          }
+                          className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Take Profit ($)</Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={config.takeProfit}
+                          onChange={(e) =>
+                            updateConfig(
+                              'takeProfit',
+                              Math.max(0, parseFloat(e.target.value || '0') || 0)
+                            )
+                          }
+                          className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Stop Loss ($)</Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={config.stopLoss}
+                          onChange={(e) =>
+                            updateConfig(
+                              'stopLoss',
+                              Math.max(0, parseFloat(e.target.value || '0') || 0)
+                            )
+                          }
+                          className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Recovery Mode</Label>
+                        <Select
+                          value={config.recoveryMode}
+                          onValueChange={(v) =>
+                            updateConfig('recoveryMode', v as BacktestRecoveryMode)
+                          }
+                        >
+                          <SelectTrigger className="h-8 text-xs bg-card border-white/10">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="standard" className="text-xs">
+                              Standard Martingale
+                            </SelectItem>
+                            <SelectItem value="auto_martingale" className="text-xs">
+                              Auto Martingale
+                            </SelectItem>
+                            <SelectItem value="ratio_recovery" className="text-xs">
+                              Ratio Recovery
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      {config.recoveryMode === 'standard' && (
+                        <div className="space-y-1">
+                          <Label className="text-[10px] text-muted-foreground">Multiplier</Label>
+                          <Input
+                            type="number"
+                            min="1"
+                            step="0.1"
+                            value={config.martingaleMultiplier}
+                            onChange={(e) =>
+                              updateConfig(
+                                'martingaleMultiplier',
+                                Math.max(1, parseFloat(e.target.value || '2.1') || 1)
+                              )
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+                      )}
+
+                      {config.recoveryMode === 'ratio_recovery' && (
+                        <>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">
+                              Switch After Losses
+                            </Label>
+                            <Input
+                              type="number"
+                              min="1"
+                              max="20"
+                              value={config.ratioConsecutivesToSwitch}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'ratioConsecutivesToSwitch',
+                                  Math.max(1, parseInt(e.target.value || '3', 10) || 1)
+                                )
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">Step Recovery</Label>
+                            <Input
+                              type="number"
+                              min="1"
+                              max="15"
+                              value={config.ratioStepRecovery}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'ratioStepRecovery',
+                                  Math.max(1, parseInt(e.target.value || '3', 10) || 1)
+                                )
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+                        </>
+                      )}
+
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">
+                          Max Mtg ({config.maxMartingaleAction})
+                        </Label>
+                        <div className="flex gap-1.5">
+                          <Input
+                            type="number"
+                            min="0"
+                            max="25"
+                            value={config.maxMartingale}
+                            onChange={(e) =>
+                              updateConfig(
+                                'maxMartingale',
+                                Math.max(0, parseInt(e.target.value || '0', 10) || 0)
+                              )
+                            }
+                            className="h-8 w-16 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateConfig(
+                                'maxMartingaleAction',
+                                config.maxMartingaleAction === 'reset' ? 'stop' : 'reset'
+                              )
+                            }
+                            className="h-8 px-2.5 text-[11px] font-semibold rounded-md border border-white/10 bg-card hover:bg-white/5 text-foreground uppercase whitespace-nowrap shrink-0"
+                          >
+                            {config.maxMartingaleAction}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Hunter & Virtual Shifts */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-white/5">
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-card/50 px-3 py-2">
+                        <div>
+                          <span className="text-xs font-semibold text-foreground block">
+                            Hunter Protocol
+                          </span>
+                          <span className="text-[10px] text-muted-foreground font-code tabular-nums">
+                            {config.isHunterCountEnabled
+                              ? `Pause at ${runner.hunterStrikeCount}/${config.hunterCountLimit} strikes`
+                              : 'Strikes limit: Off'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            type="number"
+                            min="1"
+                            max="20"
+                            disabled={!config.isHunterEnabled}
+                            value={config.hunterCountLimit}
+                            onChange={(e) => {
+                              updateConfig(
+                                'hunterCountLimit',
+                                Math.max(1, parseInt(e.target.value || '3', 10) || 1)
+                              );
+                              updateConfig('isHunterCountEnabled', true);
+                            }}
+                            className="h-7 w-14 text-xs font-code tabular-nums bg-background border-white/10"
+                          />
+                          <Switch
+                            checked={config.isHunterEnabled}
+                            onCheckedChange={(v) => updateConfig('isHunterEnabled', v)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-card/50 px-3 py-2">
+                        <div>
+                          <span className="text-xs font-semibold text-foreground block">
+                            Virtual Shifts
+                          </span>
+                          <span className="text-[10px] text-muted-foreground">
+                            Real losses → virtual
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            type="number"
+                            min="1"
+                            max="10"
+                            disabled={!config.isVirtualShiftsEnabled}
+                            value={config.virtualShiftsThreshold}
+                            onChange={(e) =>
+                              updateConfig(
+                                'virtualShiftsThreshold',
+                                Math.max(1, parseInt(e.target.value || '2', 10) || 1)
+                              )
+                            }
+                            className="h-7 w-14 text-xs font-code tabular-nums bg-background border-white/10"
+                          />
+                          <Switch
+                            checked={config.isVirtualShiftsEnabled}
+                            onCheckedChange={(v) => updateConfig('isVirtualShiftsEnabled', v)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* RIGHT COLUMN: Live Backtest Trade History (mirrors TradeHistory) */}
+                <div className="lg:col-span-4 rounded-xl border border-white/10 bg-background/80 overflow-hidden flex flex-col min-h-[420px] max-h-[600px]">
+                  <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between bg-white/5 shrink-0">
+                    <h3 className="font-bold flex items-center gap-1.5 text-xs text-primary uppercase tracking-tight">
+                      <History className="w-3.5 h-3.5" />
+                      Backtest Trade History
+                    </h3>
+                    <span className="text-[11px] font-code tabular-nums text-muted-foreground">
+                      {runner.trades.length} settled
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/10 bg-background/50 shrink-0">
+                    <div className="p-2 flex flex-col items-center">
+                      <span className="text-[10px] font-bold uppercase text-green-500">Won</span>
+                      <span className="text-xs font-code font-bold tabular-nums text-green-400">
+                        {runner.wins}
+                      </span>
+                    </div>
+                    <div className="p-2 flex flex-col items-center">
+                      <span className="text-[10px] font-bold uppercase text-red-500">Lost</span>
+                      <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                        {runner.losses}
+                      </span>
+                    </div>
+                    <div className="p-2 flex flex-col items-center bg-white/[0.03]">
+                      <span className="text-[10px] font-bold uppercase text-primary">Net</span>
+                      <span
+                        className={cn(
+                          'text-xs font-code font-bold tabular-nums',
+                          runner.netPnl > 0
+                            ? 'text-green-400'
+                            : runner.netPnl < 0
+                            ? 'text-red-400'
+                            : 'text-muted-foreground'
+                        )}
+                      >
+                        {runner.netPnl > 0 ? '+' : ''}
+                        {runner.netPnl.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/10 bg-white/[0.02] shrink-0">
+                    <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
+                      <span className="text-[9px] font-bold uppercase text-amber-400 tracking-tight leading-none mb-0.5">
+                        Max Stake
+                      </span>
+                      <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                        ${runner.maxStake.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
+                      <span className="text-[9px] font-bold uppercase text-red-400 tracking-tight leading-none mb-0.5">
+                        Max Consec.
+                      </span>
+                      <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                        {runner.maxConsecutiveLosses}
+                      </span>
+                    </div>
+                    <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
+                      <span className="text-[9px] font-bold uppercase text-red-400 tracking-tight leading-none mb-0.5">
+                        Loss Amt
+                      </span>
+                      <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                        {runner.maxConsecutiveLossAmount > 0
+                          ? `-$${runner.maxConsecutiveLossAmount.toFixed(2)}`
+                          : '$0.00'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {runner.openTrade && (
+                    <div className="px-3 py-1.5 border-b border-white/10 bg-primary/10 flex items-center justify-between text-xs shrink-0">
+                      <span className="font-semibold text-primary">
+                        OPEN · {formatTradeType(runner.openTrade.type, runner.openTrade.barrier)}
+                        {runner.openTrade.isVirtual ? ' · VIRT' : ''}
+                        {runner.openTrade.isHunter ? ' · HNT' : ''}
+                      </span>
+                      <span className="font-code tabular-nums text-foreground font-bold">
+                        Digit {runner.openTrade.entryDigit} · ${runner.openTrade.stake.toFixed(2)}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex-1 overflow-y-auto">
+                    <Table>
+                      <TableHeader className="bg-background/95 sticky top-0 z-10 border-b border-white/10">
+                        <TableRow className="hover:bg-transparent border-white/5 h-8">
+                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5">
+                            Time
+                          </TableHead>
+                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2">
+                            Type
+                          </TableHead>
+                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2 text-center">
+                            Digits
+                          </TableHead>
+                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2 text-right">
+                            Stake
+                          </TableHead>
+                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5 text-right">
+                            P/L
+                          </TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {runner.trades.length === 0 ? (
+                          <TableRow className="border-none">
+                            <TableCell
+                              colSpan={5}
+                              className="text-center py-16 text-xs text-muted-foreground"
+                            >
+                              Awaiting first trade trigger...
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          runner.trades.slice(0, visibleTradesLimit).map((trade) => (
+                            <TableRow
+                              key={trade.id}
+                              className="hover:bg-white/5 border-white/5 last:border-0 h-9"
+                            >
+                              <TableCell className="py-1 px-2.5 font-code tabular-nums text-[11px] text-muted-foreground">
+                                {format(trade.epoch * 1000, 'HH:mm:ss')}
+                              </TableCell>
+                              <TableCell className="py-1 px-2">
+                                <div className="flex flex-col leading-tight">
+                                  <span
+                                    className={cn(
+                                      'text-[11px] font-bold uppercase',
+                                      trade.type === 'even' || trade.type === 'over'
+                                        ? 'text-green-400'
+                                        : trade.type === 'match'
+                                        ? 'text-primary'
+                                        : 'text-red-400'
+                                    )}
+                                  >
+                                    {formatTradeType(trade.type, trade.barrier)}
+                                  </span>
+                                  {(trade.isVirtual || trade.isHunter || trade.martingaleLevel > 0) && (
+                                    <span className="text-[9px] font-code text-muted-foreground">
+                                      {trade.isVirtual ? 'VIRT ' : ''}
+                                      {trade.isHunter ? 'HNT ' : ''}
+                                      {trade.martingaleLevel > 0 ? `M${trade.martingaleLevel}` : ''}
+                                    </span>
+                                  )}
+                                </div>
+                              </TableCell>
+                              <TableCell className="py-1 px-2 text-center font-code tabular-nums text-[11px] text-foreground">
+                                {trade.entryDigit} → {trade.exitDigit ?? '…'}
+                              </TableCell>
+                              <TableCell className="py-1 px-2 text-right font-code tabular-nums text-[11px] text-foreground">
+                                {trade.stake.toFixed(2)}
+                              </TableCell>
+                              <TableCell className="py-1 px-2.5 text-right font-code tabular-nums text-[11px] font-bold">
+                                <span
+                                  className={cn(
+                                    trade.status === 'won'
+                                      ? trade.isVirtual
+                                        ? 'text-green-400/50'
+                                        : 'text-green-400'
+                                      : trade.isVirtual
+                                      ? 'text-red-400/50'
+                                      : 'text-red-400'
+                                  )}
+                                >
+                                  {trade.profit > 0 ? '+' : ''}
+                                  {trade.profit.toFixed(2)}
+                                </span>
+                              </TableCell>
+                            </TableRow>
+                          ))
+                        )}
+                      </TableBody>
+                    </Table>
+                    {runner.trades.length > visibleTradesLimit && (
+                      <div className="p-2.5 border-t border-white/10 bg-background/80 flex items-center justify-center gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setVisibleTradesLimit((prev) => prev + 500)}
+                          className="h-7 px-3 text-[11px] font-semibold"
+                        >
+                          Load +500 ({(runner.trades.length - visibleTradesLimit).toLocaleString()} more)
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setVisibleTradesLimit(runner.trades.length)}
+                          className="h-7 px-2.5 text-[11px] font-semibold text-primary"
+                        >
+                          Show All ({runner.trades.length.toLocaleString()})
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </ScrollArea>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
