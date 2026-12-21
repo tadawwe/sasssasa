@@ -46,6 +46,8 @@ export interface BacktestConfig {
   hunterCountLimit: number;
   isVirtualShiftsEnabled: boolean;
   virtualShiftsThreshold: number;
+  isLossHookEnabled: boolean;
+  lossHookThreshold: number;
   barrier: number;
   underBarrier: number;
   matchDigit: number;
@@ -107,6 +109,8 @@ export interface BacktestRunnerState {
   lastHunterTrade: { type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number } | null;
   isVirtualShifted: boolean;
   consecutiveRealLosses: number;
+  consecutiveVirtualLosses: number;
+  isHuntingInReal: boolean;
   ratioRecoveryState: RatioRecoveryState;
   openTrade: BacktestTradeRecord | null;
   trades: BacktestTradeRecord[];
@@ -182,6 +186,8 @@ export function createInitialBacktestState(initialBalance: number): BacktestRunn
     lastHunterTrade: null,
     isVirtualShifted: false,
     consecutiveRealLosses: 0,
+    consecutiveVirtualLosses: 0,
+    isHuntingInReal: false,
     ratioRecoveryState: { ...DEFAULT_RATIO_RECOVERY_STATE },
     openTrade: null,
     trades: [],
@@ -408,6 +414,8 @@ export function stepBacktestRunner(
   let lastHunterTrade = prev.lastHunterTrade;
   let isVirtualShifted = prev.isVirtualShifted;
   let consecutiveRealLosses = prev.consecutiveRealLosses;
+  let consecutiveVirtualLosses = prev.consecutiveVirtualLosses;
+  let isHuntingInReal = prev.isHuntingInReal;
   let ratioRecoveryState = prev.ratioRecoveryState;
   let trades = prev.trades;
   let openTrade: BacktestTradeRecord | null = null;
@@ -436,10 +444,21 @@ export function stepBacktestRunner(
     if (settling.isVirtual) {
       if (won) {
         virtualWins += 1;
-        isVirtualShifted = false;
-        consecutiveRealLosses = 0;
+        if (config.isLossHookEnabled) {
+          consecutiveVirtualLosses = 0;
+        } else {
+          isVirtualShifted = false;
+          consecutiveRealLosses = 0;
+        }
       } else {
         virtualLosses += 1;
+        if (config.isLossHookEnabled) {
+          consecutiveVirtualLosses += 1;
+          const hookThreshold = Math.max(1, config.lossHookThreshold || 1);
+          if (consecutiveVirtualLosses >= hookThreshold) {
+            isHuntingInReal = true;
+          }
+        }
       }
     } else {
       if (settling.stake > maxStake) {
@@ -452,6 +471,10 @@ export function stepBacktestRunner(
         currentStreakLossAmount = 0;
         martingaleLevel = 0;
         consecutiveRealLosses = 0;
+        if (config.isLossHookEnabled) {
+          isHuntingInReal = false;
+          consecutiveVirtualLosses = 0;
+        }
       } else {
         losses += 1;
         const lossAmt = Math.abs(tradeProfit);
@@ -468,7 +491,7 @@ export function stepBacktestRunner(
 
         const isDexStrategy =
           config.strategy === 'dex_even_odd' || config.strategy === 'dex_over_under';
-        if (isDexStrategy && config.isVirtualShiftsEnabled) {
+        if (!config.isLossHookEnabled && isDexStrategy && config.isVirtualShiftsEnabled) {
           consecutiveRealLosses += 1;
           const shiftThreshold = Math.max(1, config.virtualShiftsThreshold || 2);
           if (consecutiveRealLosses >= shiftThreshold) {
@@ -572,7 +595,16 @@ export function stepBacktestRunner(
   // 3. Evaluate strategy & place next 1-tick trade if another tick remains (or live stream is appending)
   const waitForLive = Boolean(options?.waitForLiveTicks);
   if (!isTerminal && !hunterPausedThisTick && (nextCursor < pack.tickCount || waitForLive)) {
-    const hunterKickstarted = config.isHunterEnabled && isHunterActive && !isVirtualShifted;
+    const isDexStrategy =
+      config.strategy === 'dex_even_odd' || config.strategy === 'dex_over_under';
+    const useVirtualHook = config.isLossHookEnabled && !isHuntingInReal;
+    const useVirtualShift =
+      !config.isLossHookEnabled &&
+      isDexStrategy &&
+      config.isVirtualShiftsEnabled &&
+      isVirtualShifted;
+    const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
+    const hunterKickstarted = config.isHunterEnabled && isHunterActive && !nextTradeIsVirtual;
     let signal: { type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number } | null = null;
 
     if (config.strategy === 'ai_trade') {
@@ -600,7 +632,7 @@ export function stepBacktestRunner(
       const baseStake = Math.max(0.35, round2(config.stake || 0.35));
       let nextStake = baseStake;
 
-      if (!isVirtualShifted) {
+      if (!nextTradeIsVirtual) {
         if (config.recoveryMode === 'ratio_recovery') {
           nextStake = getRatioRecoveryNextStake(ratioRecoveryState, baseStake, ratio);
         } else if (martingaleLevel > 0) {
@@ -631,8 +663,8 @@ export function stepBacktestRunner(
         stake: nextStake,
         status: 'open',
         profit: 0,
-        martingaleLevel: isVirtualShifted ? 0 : martingaleLevel,
-        isVirtual: isVirtualShifted,
+        martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
+        isVirtual: nextTradeIsVirtual,
         isHunter: hunterKickstarted,
         payoutRatioUsed: ratio,
       };
@@ -666,6 +698,8 @@ export function stepBacktestRunner(
     lastHunterTrade,
     isVirtualShifted,
     consecutiveRealLosses,
+    consecutiveVirtualLosses,
+    isHuntingInReal,
     ratioRecoveryState,
     openTrade,
     trades,
@@ -787,6 +821,7 @@ export async function runFullBacktestAnalysisAsync(params: {
   const ratioStep = Math.max(1, config.ratioStepRecovery || 3);
   const hunterLimit = Math.max(1, config.hunterCountLimit || 3);
   const shiftThreshold = Math.max(1, config.virtualShiftsThreshold || 2);
+  const hookThreshold = Math.max(1, config.lossHookThreshold || 1);
 
   // Precompute digits and symbol bits once (avoids repeated float-to-digit formatting)
   const digits = new Uint8Array(totalTicks);
@@ -826,6 +861,8 @@ export async function runFullBacktestAnalysisAsync(params: {
   let lastHunterTrade: BacktestRunnerState['lastHunterTrade'] = null;
   let isVirtualShifted = false;
   let consecutiveRealLosses = 0;
+  let consecutiveVirtualLosses = 0;
+  let isHuntingInReal = false;
   let ratioRecoveryState: RatioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
   let openTrade: BacktestTradeRecord | null = null;
   let status: BacktestStatus = 'running';
@@ -961,10 +998,20 @@ export async function runFullBacktestAnalysisAsync(params: {
       if (settling.isVirtual) {
         if (won) {
           virtualWins += 1;
-          isVirtualShifted = false;
-          consecutiveRealLosses = 0;
+          if (config.isLossHookEnabled) {
+            consecutiveVirtualLosses = 0;
+          } else {
+            isVirtualShifted = false;
+            consecutiveRealLosses = 0;
+          }
         } else {
           virtualLosses += 1;
+          if (config.isLossHookEnabled) {
+            consecutiveVirtualLosses += 1;
+            if (consecutiveVirtualLosses >= hookThreshold) {
+              isHuntingInReal = true;
+            }
+          }
         }
       } else {
         if (settling.stake > maxStake) maxStake = settling.stake;
@@ -975,6 +1022,10 @@ export async function runFullBacktestAnalysisAsync(params: {
           currentStreakLossAmount = 0;
           martingaleLevel = 0;
           consecutiveRealLosses = 0;
+          if (config.isLossHookEnabled) {
+            isHuntingInReal = false;
+            consecutiveVirtualLosses = 0;
+          }
         } else {
           losses += 1;
           const lossAmt = Math.abs(tradeProfit);
@@ -989,7 +1040,7 @@ export async function runFullBacktestAnalysisAsync(params: {
 
           martingaleLevel += 1;
 
-          if (isDexStrategy && config.isVirtualShiftsEnabled) {
+          if (!config.isLossHookEnabled && isDexStrategy && config.isVirtualShiftsEnabled) {
             consecutiveRealLosses += 1;
             if (consecutiveRealLosses >= shiftThreshold) {
               isVirtualShifted = true;
@@ -1078,7 +1129,14 @@ export async function runFullBacktestAnalysisAsync(params: {
 
     // 3. Evaluate strategy & place next 1-tick trade
     if (!isTerminal && !hunterPausedThisTick && nextCursor < totalTicks) {
-      const hunterKickstarted = config.isHunterEnabled && isHunterActive && !isVirtualShifted;
+      const useVirtualHook = config.isLossHookEnabled && !isHuntingInReal;
+      const useVirtualShift =
+        !config.isLossHookEnabled &&
+        isDexStrategy &&
+        config.isVirtualShiftsEnabled &&
+        isVirtualShifted;
+      const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
+      const hunterKickstarted = config.isHunterEnabled && isHunterActive && !nextTradeIsVirtual;
       let signal: { type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number } | null =
         null;
 
@@ -1105,7 +1163,7 @@ export async function runFullBacktestAnalysisAsync(params: {
         const ratio = getCachedRatio(signal.type, signal.barrier);
         let nextStake = baseStake;
 
-        if (!isVirtualShifted) {
+        if (!nextTradeIsVirtual) {
           if (config.recoveryMode === 'ratio_recovery') {
             nextStake = getRatioRecoveryNextStake(ratioRecoveryState, baseStake, ratio);
           } else if (martingaleLevel > 0) {
@@ -1134,8 +1192,8 @@ export async function runFullBacktestAnalysisAsync(params: {
           stake: nextStake,
           status: 'open',
           profit: 0,
-          martingaleLevel: isVirtualShifted ? 0 : martingaleLevel,
-          isVirtual: isVirtualShifted,
+          martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
+          isVirtual: nextTradeIsVirtual,
           isHunter: hunterKickstarted,
           payoutRatioUsed: ratio,
         };
@@ -1195,6 +1253,8 @@ export async function runFullBacktestAnalysisAsync(params: {
               lastHunterTrade,
               isVirtualShifted,
               consecutiveRealLosses,
+              consecutiveVirtualLosses,
+              isHuntingInReal,
               ratioRecoveryState,
               openTrade,
               trades: settledAsc.slice().reverse(),
@@ -1247,6 +1307,8 @@ export async function runFullBacktestAnalysisAsync(params: {
       lastHunterTrade,
       isVirtualShifted,
       consecutiveRealLosses,
+      consecutiveVirtualLosses,
+      isHuntingInReal,
       ratioRecoveryState,
       openTrade,
       trades: settledAsc.slice().reverse(),

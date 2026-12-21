@@ -178,8 +178,12 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         isHunterEnabled: Boolean(isHunterEnabled),
         isHunterCountEnabled: Boolean(executionSettings.isHunterCountEnabled),
         hunterCountLimit: parseIntClamped(executionSettings.hunterCount, 3, 1, 20),
-        isVirtualShiftsEnabled: Boolean(executionSettings.isVirtualShiftsEnabled),
+        isVirtualShiftsEnabled:
+          Boolean(executionSettings.isVirtualShiftsEnabled) &&
+          !Boolean(executionSettings.isLossHookEnabled),
         virtualShiftsThreshold: parseIntClamped(executionSettings.virtualShifts, 2, 1, 20),
+        isLossHookEnabled: Boolean(executionSettings.isLossHookEnabled),
+        lossHookThreshold: parseIntClamped(executionSettings.lossHook, 1, 1, 50),
         barrier: parseIntClamped(overBarrierRaw, 4, 0, 8),
         underBarrier: parseIntClamped(strategyParams.underBarrier, 5, 1, 9),
         matchDigit: parseIntClamped(strategyParams.matchDigit, 0, 0, 9),
@@ -540,12 +544,21 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     if (runner.status === 'stopped_hunter') return { text: 'HUNTER STOP', tone: 'text-amber-400' };
     if (isWaitingForLive) return { text: 'WAITING LIVE', tone: 'text-primary' };
     if (runner.status === 'completed') return { text: 'DAY COMPLETE', tone: 'text-green-400' };
+    if (config.isLossHookEnabled && !runner.isHuntingInReal) {
+      return {
+        text: `VIRTUAL ${runner.consecutiveVirtualLosses}/${config.lossHookThreshold}`,
+        tone: 'text-purple-400',
+      };
+    }
     if (runner.isVirtualShifted) return { text: 'VIRTUAL SHIFT', tone: 'text-orange-400' };
     if (config.isHunterEnabled && runner.isHunterActive) {
       return { text: 'HUNTER LIVE', tone: 'text-amber-400' };
     }
     if (runner.martingaleLevel > 0) {
       return { text: `MTG LVL ${runner.martingaleLevel}`, tone: 'text-primary' };
+    }
+    if (config.isLossHookEnabled && runner.isHuntingInReal) {
+      return { text: 'REAL HOOK ACTIVE', tone: 'text-green-400' };
     }
     if (runner.status === 'running') return { text: 'REPLAYING LIVE', tone: 'text-green-400' };
     if (runner.status === 'paused') return { text: 'PAUSED', tone: 'text-muted-foreground' };
@@ -1743,7 +1756,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       </div>
                     </div>
 
-                    {/* Hunter & Virtual Shifts */}
+                    {/* Hunter, Virtual Hook & Virtual Shifts */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-white/5">
                       <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-card/50 px-3 py-2">
                         <div>
@@ -1782,10 +1795,48 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-card/50 px-3 py-2">
                         <div>
                           <span className="text-xs font-semibold text-foreground block">
+                            Virtual Hook
+                          </span>
+                          <span className="text-[10px] text-muted-foreground font-code tabular-nums">
+                            {config.isLossHookEnabled
+                              ? runner.isHuntingInReal
+                                ? 'REAL node active'
+                                : `${runner.consecutiveVirtualLosses}/${config.lossHookThreshold} virt losses`
+                              : 'Virt losses → real'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            type="number"
+                            min="1"
+                            max="50"
+                            disabled={!config.isLossHookEnabled}
+                            value={config.lossHookThreshold}
+                            onChange={(e) =>
+                              updateConfig(
+                                'lossHookThreshold',
+                                parseIntClamped(e.target.value, 1, 1, 50)
+                              )
+                            }
+                            className="h-7 w-14 text-xs font-code tabular-nums bg-background border-white/10"
+                          />
+                          <Switch
+                            checked={config.isLossHookEnabled}
+                            onCheckedChange={(v) => {
+                              updateConfig('isLossHookEnabled', v);
+                              if (v) updateConfig('isVirtualShiftsEnabled', false);
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-card/50 px-3 py-2 sm:col-span-2">
+                        <div>
+                          <span className="text-xs font-semibold text-foreground block">
                             Virtual Shifts
                           </span>
                           <span className="text-[10px] text-muted-foreground">
-                            Real losses → virtual
+                            Real losses → virtual until 1 virtual win
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -1805,7 +1856,10 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           />
                           <Switch
                             checked={config.isVirtualShiftsEnabled}
-                            onCheckedChange={(v) => updateConfig('isVirtualShiftsEnabled', v)}
+                            onCheckedChange={(v) => {
+                              updateConfig('isVirtualShiftsEnabled', v);
+                              if (v) updateConfig('isLossHookEnabled', false);
+                            }}
                           />
                         </div>
                       </div>
@@ -1822,6 +1876,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                     </h3>
                     <span className="text-[11px] font-code tabular-nums text-muted-foreground">
                       {runner.trades.length} settled
+                      {runner.virtualWins + runner.virtualLosses > 0
+                        ? ` · V:${runner.virtualWins}W/${runner.virtualLosses}L`
+                        : ''}
                     </span>
                   </div>
 
