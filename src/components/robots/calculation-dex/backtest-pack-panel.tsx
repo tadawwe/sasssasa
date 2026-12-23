@@ -44,8 +44,17 @@ import {
   runFullBacktestAnalysisAsync,
   stepBacktestRunner,
 } from '@/lib/backtest-engine';
+import {
+  type OptimizationConstraints,
+  type OptimizationProgress,
+  type OptimizationSummary,
+  type OptimizedCandidateResult,
+  type OptimizerAiMode,
+  optimizeBacktestStrategyAsync,
+} from '@/lib/backtest-optimizer';
 import { getMarketPrecision } from '@/lib/simulation-engine';
 import {
+  AlertTriangle,
   Archive,
   BarChart3,
   CheckCircle2,
@@ -62,10 +71,13 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
+  Sparkles,
   StepForward,
   Trash2,
   TrendingDown,
   TrendingUp,
+  Trophy,
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -217,10 +229,36 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const [runner, setRunner] = useState<BacktestRunnerState>(() =>
     createInitialBacktestState(initialBalanceDefault)
   );
+  const [workspaceTab, setWorkspaceTab] = useState<'replay' | 'optimizer'>('replay');
   const [isAnalyzingAll, setIsAnalyzingAll] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState<BacktestAnalysisProgress | null>(null);
   const [visibleTradesLimit, setVisibleTradesLimit] = useState(200);
   const cancelAnalysisRef = useRef(false);
+
+  const [optConstraints, setOptConstraints] = useState<OptimizationConstraints>(() => {
+    const initialCfg = buildConfigFromLive();
+    const rawMaxMtg = parseInt(executionSettings.maxMartingale || '5', 10);
+    return {
+      strategy: initialCfg.strategy,
+      initialBalance: initialCfg.initialBalance,
+      stake: initialCfg.stake,
+      takeProfit: 0, // 0 = run full tick pack to compare true Final PnL across every configuration
+      stopLoss: initialCfg.stopLoss > 0 ? initialCfg.stopLoss : 50,
+      maxMartingaleAllowed: Number.isFinite(rawMaxMtg) && rawMaxMtg >= 1 ? rawMaxMtg : 5,
+      maxStakeAllowed: 0,
+      aiScannerMode: initialCfg.aiScannerMode || 'over_under',
+      aiOverBarrier: initialCfg.barrier,
+      aiUnderBarrier: initialCfg.underBarrier,
+      aiWindowMin: 5,
+      aiWindowMax: 30,
+      aiMissingMin: 1,
+      aiMissingMax: 5,
+    };
+  });
+  const [isOptimizing, setIsOptimizing] = useState(false);
+  const [optProgress, setOptProgress] = useState<OptimizationProgress | null>(null);
+  const [optSummary, setOptSummary] = useState<OptimizationSummary | null>(null);
+  const cancelOptRef = useRef(false);
 
   // Refs allow smooth speed/strategy adjustments mid-replay without dropping ticks
   const configRef = useRef(config);
@@ -245,17 +283,22 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     if (prevPackSigRef.current !== packSignature) {
       prevPackSigRef.current = packSignature;
       cancelAnalysisRef.current = true;
+      cancelOptRef.current = true;
       setIsAnalyzingAll(false);
       setAnalysisProgress(null);
+      setIsOptimizing(false);
+      setOptProgress(null);
+      setOptSummary(null);
       setVisibleTradesLimit(200);
       setRunner(createInitialBacktestState(configRef.current.initialBalance));
     }
   }, [packSignature]);
 
-  // Pause replay and cancel any running full-pack analysis if dialog closes
+  // Pause replay and cancel any running full-pack analysis/optimization if dialog closes
   useEffect(() => {
     if (!open) {
       cancelAnalysisRef.current = true;
+      cancelOptRef.current = true;
       setRunner((prev) => (prev.status === 'running' ? { ...prev, status: 'paused' } : prev));
     }
   }, [open]);
@@ -432,6 +475,83 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     setConfig((prev) => buildConfigFromLive(prev.strategy, prev));
   }, [buildConfigFromLive]);
 
+  const handleRunOptimization = useCallback(async () => {
+    const activePack = packRef.current;
+    if (!activePack || activePack.tickCount < 20) return;
+
+    if (isOptimizing) {
+      cancelOptRef.current = true;
+      return;
+    }
+
+    cancelAnalysisRef.current = true;
+    setIsAnalyzingAll(false);
+    setAnalysisProgress(null);
+    setRunner((prev) => (prev.status === 'running' ? { ...prev, status: 'paused' } : prev));
+
+    cancelOptRef.current = false;
+    setIsOptimizing(true);
+    setOptSummary(null);
+    setOptProgress({
+      phase: 'signals',
+      label: 'Preparing strategy optimizer...',
+      testedCount: 0,
+      totalCount: 1,
+      percent: 1,
+      passedCount: 0,
+      bestNetPnl: null,
+    });
+
+    try {
+      const summary = await optimizeBacktestStrategyAsync({
+        pack: activePack,
+        baseConfig: configRef.current,
+        constraints: optConstraints,
+        payoutRatioResolver: yieldResolverRef.current,
+        onProgress: (p) => setOptProgress(p),
+        shouldCancel: () => cancelOptRef.current,
+      });
+      if (!summary.cancelled) {
+        setOptSummary(summary);
+      }
+    } finally {
+      setIsOptimizing(false);
+      setOptProgress(null);
+    }
+  }, [isOptimizing, optConstraints]);
+
+  const handleApplyOptimizedResult = useCallback(
+    (result: OptimizedCandidateResult, mode: 'view_trades' | 'live_replay') => {
+      cancelAnalysisRef.current = true;
+      setIsAnalyzingAll(false);
+      setAnalysisProgress(null);
+      setVisibleTradesLimit(200);
+      setConfig(result.config);
+      if (mode === 'view_trades' && result.verifiedState) {
+        setRunner(result.verifiedState);
+      } else {
+        setRunner(createInitialBacktestState(result.config.initialBalance));
+      }
+      setWorkspaceTab('replay');
+    },
+    []
+  );
+
+  const handleCopyRiskToOptimizer = useCallback(() => {
+    setOptConstraints((prev) => ({
+      ...prev,
+      strategy: config.strategy,
+      initialBalance: config.initialBalance,
+      stake: config.stake,
+      takeProfit: 0,
+      stopLoss: config.stopLoss,
+      maxMartingaleAllowed: config.maxMartingale > 0 ? config.maxMartingale : prev.maxMartingaleAllowed,
+      aiScannerMode: config.aiScannerMode,
+      aiOverBarrier: config.barrier,
+      aiUnderBarrier: config.underBarrier,
+    }));
+  }, [config]);
+
   const updateConfig = useCallback(<K extends keyof BacktestConfig>(key: K, value: BacktestConfig[K]) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
   }, []);
@@ -553,6 +673,31 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     if (runner.isVirtualShifted) return { text: 'VIRTUAL SHIFT', tone: 'text-orange-400' };
     if (config.isHunterEnabled && runner.isHunterActive) {
       return { text: 'HUNTER LIVE', tone: 'text-amber-400' };
+    }
+    if (config.recoveryMode === 'ratio_recovery') {
+      if (runner.ratioRecoveryState.mode > 0) {
+        return runner.ratioRecoveryState.awaitingBaseWin
+          ? { text: `RATIO BASE WAIT ($${config.stake.toFixed(2)})`, tone: 'text-orange-400' }
+          : {
+              text: `STEP RECOVERY ($${runner.ratioRecoveryState.modePoolTarget.toFixed(2)})`,
+              tone: 'text-amber-400',
+            };
+      }
+      if (
+        runner.ratioRecoveryState.awaitingBaseWin ||
+        runner.ratioRecoveryState.consecutiveLossesInMode >= config.ratioConsecutivesToSwitch
+      ) {
+        return {
+          text: `RATIO WAIT WIN (${runner.ratioRecoveryState.consecutiveLossesInMode}/${config.ratioConsecutivesToSwitch})`,
+          tone: 'text-orange-400',
+        };
+      }
+      if (runner.ratioRecoveryState.consecutiveLossesInMode > 0) {
+        return {
+          text: `RATIO COUNT ${runner.ratioRecoveryState.consecutiveLossesInMode}/${config.ratioConsecutivesToSwitch}`,
+          tone: 'text-primary',
+        };
+      }
     }
     if (runner.martingaleLevel > 0) {
       return { text: `MTG LVL ${runner.martingaleLevel}`, tone: 'text-primary' };
@@ -756,7 +901,817 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         ) : (
           <ScrollArea className="flex-1 overflow-y-auto">
             <div className="p-4 md:p-5 space-y-4">
-              {/* Day Tick Log Strip + Performance KPIs */}
+              {/* Workspace Mode Switcher */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-white/10">
+                <div className="flex items-center gap-1 p-1 bg-background rounded-lg border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => setWorkspaceTab('replay')}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0',
+                      workspaceTab === 'replay'
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                    )}
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    Live Replay &amp; Analyze
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorkspaceTab('optimizer')}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0',
+                      workspaceTab === 'optimizer'
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                    )}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Strategy Optimizer
+                    {optSummary && !optSummary.cancelled && (
+                      <span
+                        className={cn(
+                          'ml-1 px-1.5 py-0.2 rounded text-[10px] font-code font-bold tabular-nums',
+                          workspaceTab === 'optimizer'
+                            ? 'bg-black/20 text-primary-foreground'
+                            : 'bg-green-500/15 text-green-400'
+                        )}
+                      >
+                        {optSummary.results.length} found
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 text-xs font-code tabular-nums text-muted-foreground">
+                  <Database className="w-3.5 h-3.5 text-primary shrink-0" />
+                  <span className="text-foreground font-semibold">
+                    {backtestPack.tickCount.toLocaleString()} ticks
+                  </span>
+                  <span>·</span>
+                  <span>
+                    {format(backtestPack.startEpoch * 1000, 'MMM d, HH:mm')} →{' '}
+                    {format(backtestPack.endEpoch * 1000, 'MMM d, HH:mm')}
+                  </span>
+                </div>
+              </div>
+
+              {workspaceTab === 'optimizer' ? (
+                <div className="space-y-4">
+                  {/* Optimizer Risk Budget & Target Strategy */}
+                  <div className="rounded-xl border border-white/10 bg-background/80 p-4 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                          <Sparkles className="w-4 h-4 text-primary shrink-0" />
+                          Strategy Risk &amp; Parameter Optimizer
+                        </h3>
+                        <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
+                          Enter your startup capital, base stake, stop loss, and max consecutive losses. Every configuration steps +1 through the parameter range across <span className="text-foreground font-semibold">Standard Martingale</span>, <span className="text-foreground font-semibold">Auto Martingale</span>, and <span className="text-foreground font-semibold">Ratio Recovery</span> combined with Virtual Hook, Virtual Shifts, and Hunter Protocol — showing true Final PnL, Max Stake, and Max Consecutives across the full tick pack.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isOptimizing}
+                        onClick={handleCopyRiskToOptimizer}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded border border-white/10 bg-card hover:bg-white/5 text-muted-foreground hover:text-foreground whitespace-nowrap shrink-0 self-start transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        Copy from Replay
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+                      <div className="space-y-1 col-span-2">
+                        <Label className="text-[11px] text-muted-foreground">Strategy to Optimize</Label>
+                        <Select
+                          disabled={isOptimizing}
+                          value={optConstraints.strategy}
+                          onValueChange={(v) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              strategy: v as BacktestStrategyId,
+                            }))
+                          }
+                        >
+                          <SelectTrigger className="h-9 text-xs font-semibold bg-card border-white/10">
+                            <SelectValue placeholder="Choose strategy" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {BACKTEST_STRATEGIES.map((st) => (
+                              <SelectItem key={st.id} value={st.id} className="text-xs">
+                                {st.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[11px] text-muted-foreground">Capital ($)</Label>
+                        <Input
+                          type="number"
+                          min="1"
+                          step="10"
+                          disabled={isOptimizing}
+                          value={optConstraints.initialBalance}
+                          onChange={(e) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              initialBalance: Math.max(1, parseFloat(e.target.value || '100') || 1),
+                            }))
+                          }
+                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[11px] text-muted-foreground">Stake ($)</Label>
+                        <Input
+                          type="number"
+                          min="0.35"
+                          step="0.05"
+                          disabled={isOptimizing}
+                          value={optConstraints.stake}
+                          onChange={(e) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              stake: Math.max(0.35, parseFloat(e.target.value || '0.35') || 0.35),
+                            }))
+                          }
+                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[11px] text-muted-foreground">Stop Loss ($)</Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          disabled={isOptimizing}
+                          value={optConstraints.stopLoss}
+                          onChange={(e) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              stopLoss: Math.max(0, parseFloat(e.target.value || '0') || 0),
+                            }))
+                          }
+                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[11px] text-muted-foreground">
+                          Max Consec.
+                        </Label>
+                        <Input
+                          type="number"
+                          min="1"
+                          max="20"
+                          step="1"
+                          disabled={isOptimizing}
+                          value={optConstraints.maxMartingaleAllowed}
+                          onChange={(e) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              maxMartingaleAllowed: Math.max(
+                                1,
+                                Math.min(20, parseInt(e.target.value || '5', 10) || 1)
+                              ),
+                            }))
+                          }
+                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label className="text-[11px] text-muted-foreground">
+                          Max Stake (0=All)
+                        </Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          disabled={isOptimizing}
+                          value={optConstraints.maxStakeAllowed}
+                          onChange={(e) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              maxStakeAllowed: Math.max(0, parseFloat(e.target.value || '0') || 0),
+                            }))
+                          }
+                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label
+                          className="text-[11px] text-muted-foreground"
+                          title="Leave 0 to run the entire tick pack and compare true Final PnL across every configuration"
+                        >
+                          TP Cap (0=Full)
+                        </Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          disabled={isOptimizing}
+                          value={optConstraints.takeProfit}
+                          onChange={(e) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              takeProfit: Math.max(0, parseFloat(e.target.value || '0') || 0),
+                            }))
+                          }
+                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                        />
+                      </div>
+                    </div>
+
+                    {/* AI Trade Specific Mode, Barriers & +1 Sweep Ranges */}
+                    {optConstraints.strategy === 'ai_trade' && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 pt-3 border-t border-white/10">
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">Scanner Mode</Label>
+                          <Select
+                            disabled={isOptimizing}
+                            value={optConstraints.aiScannerMode ?? 'over_under'}
+                            onValueChange={(v) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                aiScannerMode: v as OptimizerAiMode,
+                              }))
+                            }
+                          >
+                            <SelectTrigger className="h-8 text-xs font-semibold bg-card border-white/10">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="over_under" className="text-xs">
+                                Over / Under
+                              </SelectItem>
+                              <SelectItem value="even_odd" className="text-xs">
+                                Even / Odd
+                              </SelectItem>
+                              <SelectItem value="both" className="text-xs">
+                                Both Modes
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+
+                        {(optConstraints.aiScannerMode ?? 'over_under') !== 'even_odd' && (
+                          <>
+                            <div className="space-y-1">
+                              <Label className="text-[11px] text-muted-foreground">Over Barrier</Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                max="8"
+                                disabled={isOptimizing}
+                                value={optConstraints.aiOverBarrier ?? 4}
+                                onChange={(e) =>
+                                  setOptConstraints((prev) => ({
+                                    ...prev,
+                                    aiOverBarrier: parseIntClamped(e.target.value, 4, 0, 8),
+                                  }))
+                                }
+                                className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label className="text-[11px] text-muted-foreground">Under Barrier</Label>
+                              <Input
+                                type="number"
+                                min="1"
+                                max="9"
+                                disabled={isOptimizing}
+                                value={optConstraints.aiUnderBarrier ?? 5}
+                                onChange={(e) =>
+                                  setOptConstraints((prev) => ({
+                                    ...prev,
+                                    aiUnderBarrier: parseIntClamped(e.target.value, 5, 1, 9),
+                                  }))
+                                }
+                                className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                              />
+                            </div>
+                          </>
+                        )}
+
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">Window Min</Label>
+                          <Input
+                            type="number"
+                            min="3"
+                            max="120"
+                            disabled={isOptimizing}
+                            value={optConstraints.aiWindowMin ?? 5}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => {
+                                const minVal = parseIntClamped(e.target.value, 5, 3, 120);
+                                return {
+                                  ...prev,
+                                  aiWindowMin: minVal,
+                                  aiWindowMax: Math.max(minVal, prev.aiWindowMax ?? 30),
+                                };
+                              })
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">Window Max</Label>
+                          <Input
+                            type="number"
+                            min="3"
+                            max="150"
+                            disabled={isOptimizing}
+                            value={optConstraints.aiWindowMax ?? 30}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                aiWindowMax: parseIntClamped(
+                                  e.target.value,
+                                  30,
+                                  prev.aiWindowMin ?? 5,
+                                  150
+                                ),
+                              }))
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">Missing Min</Label>
+                          <Input
+                            type="number"
+                            min="1"
+                            max="8"
+                            disabled={isOptimizing}
+                            value={optConstraints.aiMissingMin ?? 1}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => {
+                                const minVal = parseIntClamped(e.target.value, 1, 1, 8);
+                                return {
+                                  ...prev,
+                                  aiMissingMin: minVal,
+                                  aiMissingMax: Math.max(minVal, prev.aiMissingMax ?? 5),
+                                };
+                              })
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">Missing Max</Label>
+                          <Input
+                            type="number"
+                            min="1"
+                            max="9"
+                            disabled={isOptimizing}
+                            value={optConstraints.aiMissingMax ?? 5}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                aiMissingMax: parseIntClamped(
+                                  e.target.value,
+                                  5,
+                                  prev.aiMissingMin ?? 1,
+                                  9
+                                ),
+                              }))
+                            }
+                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Optional Dex Over/Under Barrier Lock */}
+                    {optConstraints.strategy === 'dex_over_under' && (
+                      <div className="flex flex-wrap items-center gap-3 pt-3 border-t border-white/10">
+                        <div className="space-y-1 w-48">
+                          <Label className="text-[11px] text-muted-foreground">Over/Under Barrier</Label>
+                          <Select
+                            disabled={isOptimizing}
+                            value={
+                              optConstraints.dexOverBarrier === undefined
+                                ? 'auto'
+                                : String(optConstraints.dexOverBarrier)
+                            }
+                            onValueChange={(v) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                dexOverBarrier: v === 'auto' ? undefined : parseInt(v, 10),
+                              }))
+                            }
+                          >
+                            <SelectTrigger className="h-8 text-xs font-semibold bg-card border-white/10">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="auto" className="text-xs">
+                                Auto-Sweep Barriers (1–5)
+                              </SelectItem>
+                              {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((b) => (
+                                <SelectItem key={b} value={String(b)} className="text-xs">
+                                  O{b} / U{9 - b}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground font-code tabular-nums">
+                        <span>
+                          Capital:{' '}
+                          <span className="text-foreground font-semibold">
+                            ${optConstraints.initialBalance.toFixed(2)}
+                          </span>
+                        </span>
+                        <span>·</span>
+                        <span>
+                          Max Consec. ≤{' '}
+                          <span className="text-amber-400 font-bold">
+                            {optConstraints.maxMartingaleAllowed}
+                          </span>
+                        </span>
+                        <span>·</span>
+                        <span>
+                          {optConstraints.takeProfit > 0
+                            ? `TP Cap: +$${optConstraints.takeProfit.toFixed(2)}`
+                            : 'Mode: Full-Pack Final PnL'}
+                        </span>
+                        {optConstraints.stopLoss > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>No SL (-${optConstraints.stopLoss.toFixed(2)})</span>
+                          </>
+                        )}
+                      </div>
+
+                      <Button
+                        type="button"
+                        variant={isOptimizing ? 'destructive' : 'default'}
+                        onClick={handleRunOptimization}
+                        disabled={backtestPack.tickCount < 20}
+                        className="h-9 px-5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        {isOptimizing ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                            Cancel ({optProgress?.percent ?? 0}%)
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-3.5 h-3.5 mr-1.5" />
+                            Optimize Strategy
+                          </>
+                        )}
+                      </Button>
+                    </div>
+
+                    {isOptimizing && optProgress && (
+                      <div className="pt-2 border-t border-white/10 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-code tabular-nums">
+                          <span className="text-primary font-semibold flex items-center gap-2">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            {optProgress.label}
+                          </span>
+                          <span className="text-muted-foreground font-semibold">
+                            {optProgress.testedCount.toLocaleString()} tested ·{' '}
+                            <span className="text-green-400">
+                              {optProgress.passedCount} passed
+                            </span>
+                            {optProgress.bestNetPnl !== null && (
+                              <span className="text-primary ml-2">
+                                · Best +${optProgress.bestNetPnl.toFixed(2)}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <Progress value={optProgress.percent} className="h-1.5" />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Rejection & Per-Recovery-Mode Summary */}
+                  {optSummary && (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                        <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                            Configs Tested
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                            {optSummary.stats.tested.toLocaleString()}{' '}
+                            <span className="text-[10px] text-muted-foreground font-normal">
+                              ({(optSummary.durationMs / 1000).toFixed(1)}s)
+                            </span>
+                          </span>
+                        </div>
+
+                        <div className="rounded-lg border border-green-500/25 bg-green-500/5 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-green-400 block">
+                            Distinct Passed
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-green-400">
+                            {optSummary.results.length} verified
+                            {optSummary.stats.passed > optSummary.results.length && (
+                              <span className="text-[10px] text-muted-foreground ml-1 font-normal">
+                                ({optSummary.stats.passed} raw)
+                              </span>
+                            )}
+                          </span>
+                        </div>
+
+                        <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                            Discarded: Max Consec
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-amber-400">
+                            {optSummary.stats.discardedMaxMartingale.toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                            Discarded: SL / Cap
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-red-400">
+                            {optSummary.stats.discardedStopLoss.toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                            Discarded: Max Stake
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-red-400">
+                            {optSummary.stats.discardedMaxStake.toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                            Discarded: Low/Neg
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-muted-foreground">
+                            {(
+                              optSummary.stats.discardedNegativePnl +
+                              optSummary.stats.discardedNoTrades
+                            ).toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                        {optSummary.modeSummaries.map((ms) => (
+                          <div
+                            key={ms.mode}
+                            className="rounded-lg border border-white/10 bg-background/70 px-3 py-2 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block">
+                                {ms.label}
+                              </span>
+                              <span className="text-[10px] font-code text-muted-foreground truncate block">
+                                {ms.tested.toLocaleString()} tested · {ms.passed.toLocaleString()} passed
+                              </span>
+                            </div>
+                            <span
+                              className={cn(
+                                'text-xs font-code font-bold tabular-nums whitespace-nowrap shrink-0',
+                                ms.bestNetPnl !== null ? 'text-green-400' : 'text-muted-foreground'
+                              )}
+                            >
+                              {ms.bestNetPnl !== null ? `+$${ms.bestNetPnl.toFixed(2)}` : 'None passed'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Ranked Optimal Results */}
+                  {!optSummary && !isOptimizing ? (
+                    <div className="rounded-xl border border-dashed border-white/15 bg-background/50 p-8 text-center space-y-2">
+                      <ShieldCheck className="w-8 h-8 text-primary/70 mx-auto" />
+                      <h4 className="text-sm font-bold text-foreground">
+                        Ready to Find the Safest High-Return Settings
+                      </h4>
+                      <p className="text-xs text-muted-foreground max-w-lg mx-auto leading-relaxed">
+                        Click <span className="text-foreground font-semibold">Optimize Strategy</span> above to scan all parameter combinations across{' '}
+                        <span className="font-code text-primary">
+                          {backtestPack.tickCount.toLocaleString()}
+                        </span>{' '}
+                        loaded ticks and return only setups that pass your Stop Loss, Max Martingale, and Max Stake limits.
+                      </p>
+                    </div>
+                  ) : optSummary && optSummary.results.length === 0 ? (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-6 text-center space-y-2">
+                      <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
+                      <h4 className="text-sm font-bold text-foreground">
+                        No Configuration Passed All Risk Limits
+                      </h4>
+                      <p className="text-xs text-muted-foreground max-w-lg mx-auto leading-relaxed">
+                        Every tested configuration for{' '}
+                        <span className="text-foreground font-semibold">
+                          {BACKTEST_STRATEGIES.find((s) => s.id === optSummary.strategy)?.label}
+                        </span>{' '}
+                        either exceeded Max Martingale ({optConstraints.maxMartingaleAllowed}), hit Stop Loss (-${optConstraints.stopLoss.toFixed(2)}), exceeded Max Stake, or ended below zero profit. Try slightly increasing Max Martingale or Stop Loss, lowering Stake, or testing a different strategy.
+                      </p>
+                    </div>
+                  ) : optSummary ? (
+                    <div className="space-y-3">
+                      {optSummary.results.map((res) => {
+                        const isTop = res.rank === 1;
+                        return (
+                          <div
+                            key={`${res.rank}-${res.summary}`}
+                            className={cn(
+                              'rounded-xl border p-4 space-y-3 transition-colors',
+                              isTop
+                                ? 'border-primary/50 bg-primary/5'
+                                : 'border-white/10 bg-background/80'
+                            )}
+                          >
+                            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={cn(
+                                      'inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-code font-bold uppercase',
+                                      isTop
+                                        ? 'bg-primary text-primary-foreground'
+                                        : 'bg-white/10 text-foreground'
+                                    )}
+                                  >
+                                    {isTop && <Trophy className="w-3 h-3" />}
+                                    Rank #{res.rank}
+                                  </span>
+
+                                  <span
+                                    className={cn(
+                                      'inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold',
+                                      res.recoveryMode === 'standard'
+                                        ? 'border-blue-500/30 bg-blue-500/10 text-blue-400'
+                                        : res.recoveryMode === 'auto_martingale'
+                                        ? 'border-purple-500/30 bg-purple-500/10 text-purple-400'
+                                        : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+                                    )}
+                                  >
+                                    {res.isModeBest ? 'Best ' : ''}
+                                    {res.recoveryMode === 'standard'
+                                      ? 'Standard MTG'
+                                      : res.recoveryMode === 'auto_martingale'
+                                      ? 'Auto MTG'
+                                      : 'Ratio Recovery'}
+                                  </span>
+
+                                  {res.verifiedFullPackSafe ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-green-500/30 bg-green-500/10 text-[10px] font-semibold text-green-400">
+                                      <ShieldCheck className="w-3 h-3" />
+                                      Passed All Rules
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-semibold text-amber-400">
+                                      Session 1 Pass
+                                    </span>
+                                  )}
+
+                                  {res.status === 'stopped_tp' && optConstraints.takeProfit > 0 && (
+                                    <span className="text-[10px] font-code font-semibold text-green-400">
+                                      · Hit TP (+${optConstraints.takeProfit.toFixed(2)})
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="text-sm font-code font-bold text-foreground">
+                                  {res.summary}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  onClick={() => handleApplyOptimizedResult(res, 'view_trades')}
+                                  className="h-8 px-3.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5 mr-1.5" />
+                                  Apply &amp; View Trades
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handleApplyOptimizedResult(res, 'live_replay')}
+                                  className="h-8 px-3.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                                >
+                                  <Play className="w-3.5 h-3.5 mr-1.5" />
+                                  Apply for Live Replay
+                                </Button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-white/10">
+                              <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                <span className="text-[10px] uppercase text-muted-foreground block">
+                                  Final PnL
+                                </span>
+                                <span className="text-xs font-code font-bold tabular-nums text-green-400">
+                                  +${res.netPnl.toFixed(2)}
+                                </span>
+                              </div>
+
+                              <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                <span className="text-[10px] uppercase text-muted-foreground block">
+                                  Won / Lost
+                                </span>
+                                <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                  <span className="text-green-400">{res.wins}</span>/
+                                  <span className="text-red-400">{res.losses}</span>{' '}
+                                  <span className="text-[10px] text-muted-foreground">
+                                    ({res.winRate.toFixed(1)}%)
+                                  </span>
+                                  {res.virtualWins + res.virtualLosses > 0 && (
+                                    <span className="text-[10px] text-purple-400 ml-1">
+                                      V:{res.virtualWins}/{res.virtualLosses}
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+
+                              <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                <span className="text-[10px] uppercase text-muted-foreground block">
+                                  Max Stake
+                                </span>
+                                <span className="text-xs font-code font-bold tabular-nums text-amber-400">
+                                  ${res.maxStake.toFixed(2)}
+                                </span>
+                              </div>
+
+                              <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                <span className="text-[10px] uppercase text-muted-foreground block">
+                                  Max Consec. Loss
+                                </span>
+                                <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                                  {res.maxConsecutiveLosses}{' '}
+                                  <span className="text-[10px] opacity-80">
+                                    (-${res.maxConsecutiveLossAmount.toFixed(2)})
+                                  </span>
+                                </span>
+                              </div>
+
+                              <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                <span className="text-[10px] uppercase text-muted-foreground block">
+                                  Max Drawdown
+                                </span>
+                                <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                  ${res.maxDrawdown.toFixed(2)}
+                                </span>
+                              </div>
+
+                              <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                <span className="text-[10px] uppercase text-muted-foreground block">
+                                  {optConstraints.takeProfit > 0 ? 'Full-Pack Runs' : 'Final Balance'}
+                                </span>
+                                {optConstraints.takeProfit > 0 ? (
+                                  <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                    <span className="text-green-400">
+                                      {res.fullPackSessionsPassed} TP
+                                    </span>{' '}
+                                    / {res.fullPackSlHits} SL{' '}
+                                    <span className="text-[10px] text-primary">
+                                      (${res.fullPackNetPnl.toFixed(0)})
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-xs font-code font-bold tabular-nums text-primary">
+                                    ${res.finalBalance.toFixed(2)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  {/* Day Tick Log Strip + Performance KPIs */}
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
                 <div className="rounded-lg border border-primary/25 bg-background/80 px-3 py-2">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
@@ -1687,7 +2642,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         <>
                           <div className="space-y-1">
                             <Label className="text-[10px] text-muted-foreground">
-                              Switch After Losses
+                              Count to Switch
                             </Label>
                             <Input
                               type="number"
@@ -2070,6 +3025,8 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   </div>
                 </div>
               </div>
+                </>
+              )}
             </div>
           </ScrollArea>
         )}

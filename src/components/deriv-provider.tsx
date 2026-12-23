@@ -1919,7 +1919,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       } finally {
         clearTimeout(otpTimeout);
       }
-      const otpData = await otpRes.json();
+
+      if (isUnloadingRef.current || isIntentionalCloseRef.current || activeAccountIdRef.current !== accountId) {
+        isConnectingWsRef.current = false;
+        return;
+      }
+
+      const otpData = await otpRes.json().catch(() => ({} as { ws_url?: string; error?: string }));
 
       if (otpRes.status === 401) {
         isConnectingWsRef.current = false;
@@ -2422,6 +2428,11 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       };
     } catch (err: any) {
       isConnectingWsRef.current = false;
+      if (isUnloadingRef.current || isIntentionalCloseRef.current || activeAccountIdRef.current !== accountId) {
+        setIsAuthorizing(false);
+        return;
+      }
+
       failedReconnectAttemptsRef.current += 1;
       if (disconnectedAtRef.current === null) {
         disconnectedAtRef.current = Date.now();
@@ -2434,7 +2445,22 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         hasCeasedCompletelyRef.current = true;
       }
 
-      console.error('Deriv WebSocket connect error:', err);
+      const errMsg = String(err?.message || '');
+      const isTransientNetwork =
+        err?.name === 'AbortError' ||
+        err?.name === 'TypeError' ||
+        errMsg.includes('Failed to fetch') ||
+        errMsg.includes('NetworkError') ||
+        errMsg.includes('Load failed') ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+      console.warn(
+        isTransientNetwork
+          ? `Deriv WebSocket connect waiting for network/server (${errMsg || 'offline'}); scheduling retry.`
+          : 'Deriv WebSocket connect interrupted:',
+        isTransientNetwork ? undefined : err
+      );
+
       writeRecoverySnapshot();
       setIsConnected(false);
       setNetworkStrength(0);
@@ -2443,8 +2469,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       setNetworkGlitch(true);
       setIsReconnecting(true);
       setIsAuthorizing(false);
-      if (!options?.silent) {
-        toast({ variant: "destructive", title: "WebSocket Disconnected", description: err.message || "Retrying persistent WebSocket connection..." });
+      if (!options?.silent && !isTransientNetwork) {
+        toast({ variant: "destructive", title: "WebSocket Disconnected", description: errMsg || "Retrying persistent WebSocket connection..." });
       }
     }
   }, [getSessionToken, updateNetworkMetricsFromLatency, writeRecoverySnapshot, upsertPayoutChecklistEntry, reconcileTradeWithDeriv, isContractPayoutFixed]);
@@ -4170,6 +4196,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
               stepTargetProfit: Number(parsedRatio.stepTargetProfit) || 0,
               modeLossesAccumulator: Number(parsedRatio.modeLossesAccumulator) || 0,
               subLossPool: Number(parsedRatio.subLossPool) || 0,
+              awaitingBaseWin: Boolean(parsedRatio.awaitingBaseWin),
             };
             ratioRecoveryStateRef.current = normalizedRatio;
             setRatioRecoveryState(normalizedRatio);
@@ -5047,10 +5074,15 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
             ? `VIRTUAL SHIFT ACTIVE (MTG LVL ${currentMartingaleLevel} PAUSED)`
             : executionSettings.isRatioRecoveryEnabled
               ? (ratioRecoveryState.mode === 0
-                  ? (ratioRecoveryState.defaultStageLoss > 0
-                      ? `RATIO DEFAULT STAGE · LOSS $${ratioRecoveryState.defaultStageLoss.toFixed(2)} (${ratioRecoveryState.consecutiveLossesInMode}/${executionSettings.ratioConsecutivesToSwitch || '3'})`
-                      : 'RATIO RECOVERY · DEFAULT STAGE')
-                  : `RATIO MODE ${ratioRecoveryState.mode} · TARGET $${ratioRecoveryState.modePoolTarget.toFixed(2)} (${ratioRecoveryState.subLossPool > 0 ? `SUB-RECOVERY $${ratioRecoveryState.subLossPool.toFixed(2)}` : `STEP $${ratioRecoveryState.stepTargetProfit.toFixed(2)}`})`)
+                  ? (ratioRecoveryState.awaitingBaseWin ||
+                     ratioRecoveryState.consecutiveLossesInMode >= (parseInt(executionSettings.ratioConsecutivesToSwitch || '3', 10) || 3)
+                      ? `RATIO WAIT WIN ($${executionSettings.stake}) · LOSS $${ratioRecoveryState.defaultStageLoss.toFixed(2)} (${ratioRecoveryState.consecutiveLossesInMode}/${executionSettings.ratioConsecutivesToSwitch || '3'})`
+                      : ratioRecoveryState.defaultStageLoss > 0
+                        ? `RATIO COUNT · LOSS $${ratioRecoveryState.defaultStageLoss.toFixed(2)} (${ratioRecoveryState.consecutiveLossesInMode}/${executionSettings.ratioConsecutivesToSwitch || '3'})`
+                        : 'RATIO RECOVERY · BASE STAKE')
+                  : ratioRecoveryState.awaitingBaseWin
+                    ? `RATIO BASE RESET ($${executionSettings.stake}) · POOL $${ratioRecoveryState.modePoolTarget.toFixed(2)}`
+                    : `RATIO STEP RECOVERY · POOL $${ratioRecoveryState.modePoolTarget.toFixed(2)} (STEP $${ratioRecoveryState.stepTargetProfit.toFixed(2)})`)
               : (activeRobotId === 'calculation_dex' && executionSettings.isVirtualShiftsEnabled)
                 ? `REAL ACCOUNT · ${consecutiveRealLosses}/${Math.max(1, parseInt(executionSettings.virtualShifts || '2', 10) || 2)} LOSSES TO SHIFT · LVL ${currentMartingaleLevel}`
                 : (isHunterEnabled && isHunterActive)

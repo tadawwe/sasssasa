@@ -1,14 +1,14 @@
 export interface RatioRecoveryState {
-  mode: number; // 0 = Default Stage, 1 = Mode 1, 2 = Mode 2, ...
-  consecutiveLossesInMode: number;
-  defaultStageLoss: number;
-  modePoolTarget: number;
-  stepTargetProfit: number;
-  modeLossesAccumulator: number;
-  subLossPool: number;
+  mode: number; // 0 = Default Counting Stage, 1 = Step Recovery Stage
+  consecutiveLossesInMode: number; // Mode 0: cumulative (non-consecutive) base losses toward Count to Switch. Mode >= 1: recovery losses counter.
+  defaultStageLoss: number; // Accumulated base-stake losses in Mode 0
+  modePoolTarget: number; // Remaining cumulative loss pool to recover in Step Recovery
+  stepTargetProfit: number; // Per-step profit target (= modePoolTarget / steps)
+  modeLossesAccumulator: number; // Cumulative losses incurred inside Step Recovery
+  subLossPool: number; // Retained as 0 for backward-compatible snapshots
+  awaitingBaseWin?: boolean; // True after a Step Recovery loss: drops back to baseStake until a win recalculates steps
 }
 
-export const RATIO_RECOVERY_PROFIT_BUFFER = 0.29;
 export const RATIO_MIN_STAKE = 0.35;
 
 export const DEFAULT_RATIO_RECOVERY_STATE: RatioRecoveryState = {
@@ -19,6 +19,7 @@ export const DEFAULT_RATIO_RECOVERY_STATE: RatioRecoveryState = {
   stepTargetProfit: 0,
   modeLossesAccumulator: 0,
   subLossPool: 0,
+  awaitingBaseWin: false,
 };
 
 function round2(val: number): number {
@@ -154,12 +155,9 @@ export function getAutoMartingaleNextStake(
 
 /**
  * Determines the exact next trade stake according to the current Ratio Recovery state:
- * - Mode 0 (Default Stage):
- *   - No loss yet -> baseStake
- *   - After loss(es) before switching threshold -> exact stake to recover `defaultStageLoss`
- * - Mode >= 1:
- *   - If recovering a lost Mode step (`subLossPool > 0`) -> exact stake to recover ONLY `subLossPool`
- *   - Otherwise -> exact stake whose win profit recovers `min(stepTargetProfit, modePoolTarget)`
+ * - Mode 0 (Counting Stage): always uses flat `baseStake` (never applies martingale).
+ * - Mode >= 1 with `awaitingBaseWin`: resets back to flat `baseStake` after a step loss until a win occurs.
+ * - Mode >= 1 (Active Step Recovery): stakes exact amount needed to win `min(stepTargetProfit, modePoolTarget)`.
  */
 export function getRatioRecoveryNextStake(
   state: RatioRecoveryState,
@@ -168,15 +166,8 @@ export function getRatioRecoveryNextStake(
 ): number {
   const safeBase = Math.max(RATIO_MIN_STAKE, round2(baseStake || RATIO_MIN_STAKE));
 
-  if (state.mode === 0) {
-    if (state.defaultStageLoss <= 0.005) {
-      return safeBase;
-    }
-    return calcRecoveryStake(state.defaultStageLoss, payoutRatio);
-  }
-
-  if (state.subLossPool > 0.005) {
-    return calcRecoveryStake(state.subLossPool, payoutRatio);
+  if (state.mode === 0 || state.awaitingBaseWin) {
+    return safeBase;
   }
 
   const targetStep =
@@ -195,7 +186,20 @@ export function getRatioRecoveryNextStake(
 }
 
 /**
- * Advances the Ratio Recovery state machine after a settled real/demo trade.
+ * Advances the Ratio Recovery state machine after a settled real/demo trade:
+ * - Mode 0: stays on flat `baseStake` and tracks unrecovered losses and loss count.
+ *   - On WIN: subtracts win profit from `defaultStageLoss`. If fully recovered (`<= 0.009`),
+ *     resets the switch count and loss pool back to 0.
+ *   - Once loss count reaches `Count to switch` with unrecovered losses, it stays on flat
+ *     `baseStake` and waits for a winning trade before shifting to Step Recovery.
+ *     On that confirming win, if any loss still remains (`defaultStageLoss - winProfit > 0.009`),
+ *     it divides the remaining pool by `Step Recovery` and begins Mode 1.
+ * - Mode >= 1 (Active Step Recovery):
+ *   - On WIN: subtracts profit from remaining pool and repeats step stake; resets to Mode 0 (`baseStake`) once pool <= 0.009.
+ *   - On LOSS: adds loss to pool and resets back to `baseStake` (`awaitingBaseWin = true`).
+ * - Mode >= 1 (`awaitingBaseWin = true`):
+ *   - On LOSS: adds loss to pool and stays at `baseStake`.
+ *   - On WIN: updates remaining pool, re-divides by `Step Recovery`, and resumes Step Recovery.
  */
 export function stepRatioRecoveryState(
   prev: RatioRecoveryState,
@@ -204,79 +208,101 @@ export function stepRatioRecoveryState(
     stake: number;
     profit: number; // positive on win, negative on loss (e.g. -stake)
     consecutivesToSwitch: number;
+    countToSwitch?: number;
     stepRecovery: number;
   }
 ): RatioRecoveryState {
   const { won, stake, profit } = params;
-  const switchThreshold = Math.max(1, Math.floor(params.consecutivesToSwitch || 3));
+  const switchThreshold = Math.max(
+    1,
+    Math.floor((params.countToSwitch ?? params.consecutivesToSwitch) || 3)
+  );
   const steps = Math.max(1, Math.floor(params.stepRecovery || 3));
   const tradeStake = Math.max(0, Number(stake) || 0);
   const tradeLoss = won ? 0 : Math.abs(profit < 0 ? profit : tradeStake);
   const tradeWinProfit = won ? Math.max(0, profit) : 0;
 
-  // MODE 0: DEFAULT STAGE
+  // MODE 0: FLAT BASE-STAKE COUNTING STAGE (resets switch count if losses are recovered)
   if (prev.mode === 0) {
     if (won) {
-      return { ...DEFAULT_RATIO_RECOVERY_STATE };
-    }
+      const nextDefaultLoss = round4(Math.max(0, prev.defaultStageLoss - tradeWinProfit));
 
-    const nextLossesCount = prev.consecutiveLossesInMode + 1;
-    const nextDefaultLoss = round4(prev.defaultStageLoss + tradeLoss);
+      // Losses fully recovered before (or upon) switching: reset switch count & pool completely
+      if (nextDefaultLoss <= 0.009) {
+        return { ...DEFAULT_RATIO_RECOVERY_STATE };
+      }
 
-    if (nextLossesCount >= switchThreshold) {
-      // Shift to Mode 1: cumulative default loss + 0.29 added profit buffer, divided by Step Recovery
-      const mode1Pool = round4(nextDefaultLoss + RATIO_RECOVERY_PROFIT_BUFFER);
-      const stepTarget = round4(mode1Pool / steps);
+      // Only shift into Step Recovery on a WIN once Count to Switch has been reached with unrecovered losses
+      if (prev.awaitingBaseWin || prev.consecutiveLossesInMode >= switchThreshold) {
+        const stepTarget = round4(nextDefaultLoss / steps);
+        return {
+          mode: 1,
+          consecutiveLossesInMode: 0,
+          defaultStageLoss: 0,
+          modePoolTarget: nextDefaultLoss,
+          stepTargetProfit: stepTarget,
+          modeLossesAccumulator: 0,
+          subLossPool: 0,
+          awaitingBaseWin: false,
+        };
+      }
+
+      // Threshold not yet reached and loss still unrecovered: keep switch count, update remaining loss pool
       return {
-        mode: 1,
-        consecutiveLossesInMode: 0,
-        defaultStageLoss: 0,
-        modePoolTarget: mode1Pool,
-        stepTargetProfit: stepTarget,
-        modeLossesAccumulator: 0,
+        ...prev,
+        defaultStageLoss: nextDefaultLoss,
         subLossPool: 0,
+        awaitingBaseWin: false,
       };
     }
+
+    // Loss in Mode 0: keep staking flat baseStake and mark awaitingBaseWin once threshold is met
+    const nextLossesCount = prev.consecutiveLossesInMode + 1;
+    const nextDefaultLoss = round4(prev.defaultStageLoss + tradeLoss);
+    const thresholdReached = nextLossesCount >= switchThreshold;
 
     return {
       ...prev,
       consecutiveLossesInMode: nextLossesCount,
       defaultStageLoss: nextDefaultLoss,
+      subLossPool: 0,
+      awaitingBaseWin: thresholdReached,
     };
   }
 
-  // MODE >= 1
-  if (won) {
-    if (prev.subLossPool > 0.005) {
-      // Recovering a lost Mode step
-      const remainingSub = round4(Math.max(0, prev.subLossPool - tradeWinProfit));
-      const surplus = round4(Math.max(0, tradeWinProfit - prev.subLossPool));
-      const nextPoolTarget = round4(Math.max(0, prev.modePoolTarget - surplus));
-
-      if (remainingSub <= 0.005) {
-        if (nextPoolTarget <= 0.009) {
-          return { ...DEFAULT_RATIO_RECOVERY_STATE };
-        }
-        // Sub-loss recovered! Keep trading Mode base step stake for remaining pool
-        return {
-          ...prev,
-          consecutiveLossesInMode: 0,
-          modeLossesAccumulator: 0,
-          subLossPool: 0,
-          modePoolTarget: nextPoolTarget,
-        };
-      }
-
-      // Partial recovery (unlikely with ceil rounding, but handled cleanly)
+  // MODE >= 1: BASE-STAKE RESET WAIT AFTER A STEP RECOVERY LOSS
+  if (prev.awaitingBaseWin) {
+    if (!won) {
+      const nextPoolTarget = round4(prev.modePoolTarget + tradeLoss);
       return {
         ...prev,
-        consecutiveLossesInMode: 0,
-        modeLossesAccumulator: 0,
-        subLossPool: remainingSub,
+        consecutiveLossesInMode: prev.consecutiveLossesInMode + 1,
+        modePoolTarget: nextPoolTarget,
+        modeLossesAccumulator: round4(prev.modeLossesAccumulator + tradeLoss),
+        subLossPool: 0,
+        awaitingBaseWin: true,
       };
     }
 
-    // Normal base-step win inside Mode M
+    // Won at base stake: recalculate remaining pool and divide into `steps`
+    const nextPoolTarget = round4(Math.max(0, prev.modePoolTarget - tradeWinProfit));
+    if (nextPoolTarget <= 0.009) {
+      return { ...DEFAULT_RATIO_RECOVERY_STATE };
+    }
+
+    const nextStepTarget = round4(nextPoolTarget / steps);
+    return {
+      ...prev,
+      consecutiveLossesInMode: 0,
+      modePoolTarget: nextPoolTarget,
+      stepTargetProfit: nextStepTarget,
+      subLossPool: 0,
+      awaitingBaseWin: false,
+    };
+  }
+
+  // MODE >= 1: ACTIVE STEP RECOVERY
+  if (won) {
     const nextPoolTarget = round4(Math.max(0, prev.modePoolTarget - tradeWinProfit));
     if (nextPoolTarget <= 0.009) {
       return { ...DEFAULT_RATIO_RECOVERY_STATE };
@@ -285,36 +311,20 @@ export function stepRatioRecoveryState(
     return {
       ...prev,
       consecutiveLossesInMode: 0,
-      modeLossesAccumulator: 0,
-      subLossPool: 0,
       modePoolTarget: nextPoolTarget,
-    };
-  }
-
-  // LOSS INSIDE MODE >= 1
-  const nextConsecutiveLosses = prev.consecutiveLossesInMode + 1;
-  const nextModeLossesAcc = round4(prev.modeLossesAccumulator + tradeLoss);
-  const nextSubLossPool = round4(prev.subLossPool + tradeLoss);
-
-  if (nextConsecutiveLosses >= switchThreshold) {
-    // Escalate to Mode M + 1: add accumulated losses in current Mode + remaining pool target, divide by steps
-    const escalatedPool = round4(prev.modePoolTarget + nextModeLossesAcc);
-    const escalatedStepTarget = round4(escalatedPool / steps);
-    return {
-      mode: prev.mode + 1,
-      consecutiveLossesInMode: 0,
-      defaultStageLoss: 0,
-      modePoolTarget: escalatedPool,
-      stepTargetProfit: escalatedStepTarget,
-      modeLossesAccumulator: 0,
       subLossPool: 0,
+      awaitingBaseWin: false,
     };
   }
 
+  // Loss inside Step Recovery -> add loss to pool and reset back to base stake (no martingale)
+  const nextPoolTarget = round4(prev.modePoolTarget + tradeLoss);
   return {
     ...prev,
-    consecutiveLossesInMode: nextConsecutiveLosses,
-    modeLossesAccumulator: nextModeLossesAcc,
-    subLossPool: nextSubLossPool,
+    consecutiveLossesInMode: prev.consecutiveLossesInMode + 1,
+    modePoolTarget: nextPoolTarget,
+    modeLossesAccumulator: round4(prev.modeLossesAccumulator + tradeLoss),
+    subLossPool: 0,
+    awaitingBaseWin: true,
   };
 }
