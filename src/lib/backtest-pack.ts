@@ -21,8 +21,8 @@ export function getDerivVolatilityLimits(symbol: string, displayName?: string): 
   const ticksPerDay = isOneSecond ? 86400 : 43200;
   const maxTicksPerRequest = 5000;
   const batchesPerDay = Math.ceil(ticksPerDay / maxTicksPerRequest);
-  const derivRetentionDays = 7;
-  const recommendedMaxDays = isOneSecond ? 3 : 7;
+  const derivRetentionDays = 60;
+  const recommendedMaxDays = isOneSecond ? 14 : 30;
 
   return {
     symbol: upper,

@@ -10,8 +10,10 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { Calendar } from '@/components/ui/calendar';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Progress } from '@/components/ui/progress';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Switch } from '@/components/ui/switch';
@@ -57,6 +59,7 @@ import {
   AlertTriangle,
   Archive,
   BarChart3,
+  CalendarDays,
   CheckCircle2,
   Database,
   Download,
@@ -88,7 +91,7 @@ interface BacktestPackPanelProps {
 }
 
 const SPEED_PRESETS = [1, 2, 5, 15, 50, 200, 500];
-const DAY_PRESETS = [1, 2, 3, 7];
+const DAY_PRESETS = [1, 3, 7, 14, 21, 30, 60];
 
 function formatTradeType(type: string, barrier?: number): string {
   switch (type) {
@@ -122,6 +125,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     setBacktestAppendLive,
     syncBacktestPack,
     syncBacktestPackByCount,
+    syncBacktestPackByDate,
     cancelBacktestSync,
     clearBacktestPack,
     applyBacktestPatternsToDex,
@@ -133,9 +137,11 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     [selectedSymbol, activeMarket?.display_name]
   );
 
-  const [loadMode, setLoadMode] = useState<'days' | 'count'>('days');
+  const [loadMode, setLoadMode] = useState<'days' | 'count' | 'date'>('days');
   const [daysInput, setDaysInput] = useState<string>('1');
   const [countInput, setCountInput] = useState<string>('1000');
+  const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined);
+  const [calendarOpen, setCalendarOpen] = useState(false);
 
   const initialBalanceDefault = useMemo(() => {
     const bal = authState.balance ?? 0;
@@ -315,13 +321,34 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     return Math.min(200000, Math.max(50, num));
   }, [countInput]);
 
-  const estimatedTicks = loadMode === 'count' ? parsedCount : Math.round(parsedDays * limitInfo.ticksPerDay);
+  const estimatedTicks =
+    loadMode === 'count'
+      ? parsedCount
+      : loadMode === 'date'
+        ? limitInfo.ticksPerDay
+        : Math.round(parsedDays * limitInfo.ticksPerDay);
+
+  const selectedDateIso = selectedDate ? format(selectedDate, 'yyyy-MM-dd') : null;
+
+  const handleSelectCalendarDate = async (date: Date | undefined) => {
+    if (!date || backtestSyncProgress.isSyncing) return;
+    setSelectedDate(date);
+    setLoadMode('date');
+    setCalendarOpen(false);
+    const iso = format(date, 'yyyy-MM-dd');
+    const loaded = await syncBacktestPackByDate(iso, selectedSymbol);
+    if (loaded) {
+      setRunner(createInitialBacktestState(config.initialBalance));
+    }
+  };
 
   const handleLoadPack = async () => {
     const loaded =
       loadMode === 'count'
         ? await syncBacktestPackByCount(parsedCount, selectedSymbol)
-        : await syncBacktestPack(parsedDays, selectedSymbol);
+        : loadMode === 'date' && selectedDateIso
+          ? await syncBacktestPackByDate(selectedDateIso, selectedSymbol)
+          : await syncBacktestPack(parsedDays, selectedSymbol);
     if (loaded) {
       setRunner(createInitialBacktestState(config.initialBalance));
     }
@@ -725,7 +752,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                 </span>
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-0.5 font-code tabular-nums">
-                Deriv Limits: 1 tick / {limitInfo.intervalSeconds}s · {limitInfo.ticksPerDay.toLocaleString()} ticks/day · {limitInfo.maxTicksPerRequest.toLocaleString()} ticks/req · Max {limitInfo.derivRetentionDays}d{limitInfo.isOneSecond ? ' (3d rec.)' : ''}
+                Deriv Limits: 1 tick / {limitInfo.intervalSeconds}s · {limitInfo.ticksPerDay.toLocaleString()} ticks/day · {limitInfo.maxTicksPerRequest.toLocaleString()} ticks/req · Max {limitInfo.derivRetentionDays}d ({limitInfo.recommendedMaxDays}d rec.)
               </DialogDescription>
             </div>
 
@@ -768,6 +795,45 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                     {d}d
                   </button>
                 ))}
+                <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={backtestSyncProgress.isSyncing}
+                      aria-label="Pick a specific date to download tick history"
+                      title="Download tick history for a specific calendar date"
+                      className={cn(
+                        'inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0',
+                        loadMode === 'date'
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground hover:bg-white/5',
+                        backtestSyncProgress.isSyncing && 'opacity-50 cursor-not-allowed'
+                      )}
+                    >
+                      <CalendarDays className="w-3.5 h-3.5 shrink-0" />
+                      {loadMode === 'date' && selectedDate ? format(selectedDate, 'MMM d') : null}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent className="w-auto p-0 bg-card border-white/10" align="end">
+                    <div className="px-3 pt-2.5 pb-1 border-b border-white/10">
+                      <p className="text-xs font-semibold text-foreground">Download Specific Date</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Click a date to download its full 24h ticks for {selectedSymbol}.
+                      </p>
+                    </div>
+                    <Calendar
+                      mode="single"
+                      selected={selectedDate}
+                      onSelect={handleSelectCalendarDate}
+                      disabled={(date) => {
+                        const endOfToday = new Date();
+                        endOfToday.setHours(23, 59, 59, 999);
+                        return date > endOfToday;
+                      }}
+                      initialFocus
+                    />
+                  </PopoverContent>
+                </Popover>
               </div>
 
               {loadMode === 'count' ? (
@@ -782,7 +848,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   onChange={(e) => setCountInput(e.target.value)}
                   className="w-24 h-9 font-code tabular-nums text-xs font-bold bg-card border-white/10"
                 />
-              ) : (
+              ) : loadMode === 'days' ? (
                 <Input
                   type="number"
                   aria-label="Days to load"
@@ -794,7 +860,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   onChange={(e) => setDaysInput(e.target.value)}
                   className="w-20 h-9 font-code tabular-nums text-xs font-bold bg-card border-white/10"
                 />
-              )}
+              ) : null}
 
               {backtestSyncProgress.isSyncing ? (
                 <Button
@@ -817,7 +883,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   <Download className="w-3.5 h-3.5 mr-1.5" />
                   {loadMode === 'count'
                     ? `Load ${parsedCount.toLocaleString()} Ticks`
-                    : `Load ${parsedDays === 1 ? '1 Day' : `${parsedDays} Days`}`}
+                    : loadMode === 'date' && selectedDate
+                      ? `Load ${format(selectedDate, 'MMM d, yyyy')}`
+                      : `Load ${parsedDays === 1 ? '1 Day' : `${parsedDays} Days`}`}
                 </Button>
               )}
 
@@ -877,6 +945,12 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
             </div>
           )}
 
+          {loadMode === 'days' && parsedDays >= 14 && !backtestSyncProgress.isSyncing && (
+            <p className="mt-2 text-xs text-amber-400/90 font-code tabular-nums">
+              Estimated ~{estimatedTicks.toLocaleString()} ticks (~{Math.ceil(estimatedTicks / limitInfo.maxTicksPerRequest).toLocaleString()} requests). Actual depth depends on Deriv&apos;s archive for {selectedSymbol}; if Deriv stops earlier, all available ticks are saved automatically.
+            </p>
+          )}
+
           {backtestSyncProgress.error && !backtestSyncProgress.isSyncing && (
             <p className="mt-2 text-xs text-red-400 font-medium">{backtestSyncProgress.error}</p>
           )}
@@ -888,10 +962,26 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
             <div className="max-w-md text-center space-y-3 rounded-xl border border-dashed border-white/15 bg-background/50 p-8">
               <Archive className="w-9 h-9 text-muted-foreground/60 mx-auto" />
               <h3 className="text-sm font-bold text-foreground">
-                Load 1 Day of Historical Ticks to Start Backtest
+                Load{' '}
+                {loadMode === 'count'
+                  ? `${parsedCount.toLocaleString()} Ticks`
+                  : loadMode === 'date' && selectedDate
+                    ? `${format(selectedDate, 'MMM d, yyyy')} Ticks`
+                    : parsedDays === 1
+                      ? '1 Day of Historical Ticks'
+                      : `${parsedDays} Days of Historical Ticks`}{' '}
+                to Start Backtest
               </h3>
               <p className="text-xs text-muted-foreground leading-relaxed">
-                Click <span className="text-foreground font-semibold">Load 1 Day</span> above to fetch ~
+                Click{' '}
+                <span className="text-foreground font-semibold">
+                  {loadMode === 'count'
+                    ? `Load ${parsedCount.toLocaleString()} Ticks`
+                    : loadMode === 'date' && selectedDate
+                      ? `Load ${format(selectedDate, 'MMM d, yyyy')}`
+                      : `Load ${parsedDays === 1 ? '1 Day' : `${parsedDays} Days`}`}
+                </span>{' '}
+                above (or pick any date from the calendar icon) to fetch ~
                 {estimatedTicks.toLocaleString()} historical ticks for{' '}
                 <span className="font-code text-primary">{selectedSymbol}</span> via WebSocket and
                 log every tick for live strategy replay.
@@ -1826,7 +1916,11 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       <span className="text-primary font-semibold">
                         {backtestPack.mode === 'count'
                           ? `(Last ${(backtestPack.requestedCount || backtestPack.tickCount).toLocaleString()} + ${liveAddedTicks.toLocaleString()} live)`
-                          : `(${((backtestPack.endEpoch - backtestPack.startEpoch) / 3600).toFixed(1)}h / ${(backtestPack.daysRequested * 24).toFixed(0)}h${liveAddedTicks > 0 ? ` · +${liveAddedTicks.toLocaleString()} live` : ''})`}
+                          : backtestPack.mode === 'date' && backtestPack.requestedDate
+                            ? `(${backtestPack.requestedDate} · ${((backtestPack.endEpoch - backtestPack.startEpoch) / 3600).toFixed(1)}h${liveAddedTicks > 0 ? ` · +${liveAddedTicks.toLocaleString()} live` : ''})`
+                            : backtestPack.daysRequested >= 7
+                              ? `(${((backtestPack.endEpoch - backtestPack.startEpoch) / 86400).toFixed(1)}d / ${backtestPack.daysRequested}d${liveAddedTicks > 0 ? ` · +${liveAddedTicks.toLocaleString()} live` : ''})`
+                              : `(${((backtestPack.endEpoch - backtestPack.startEpoch) / 3600).toFixed(1)}h / ${(backtestPack.daysRequested * 24).toFixed(0)}h${liveAddedTicks > 0 ? ` · +${liveAddedTicks.toLocaleString()} live` : ''})`}
                       </span>
                       {backtestAppendLive && (
                         <span className="ml-2 text-green-400 font-semibold">

@@ -242,8 +242,9 @@ export interface BacktestTickPack {
   syncedAt: number;
   epochs: number[];
   quotes: number[];
-  mode?: 'days' | 'count';
+  mode?: 'days' | 'count' | 'date';
   requestedCount?: number;
+  requestedDate?: string; // YYYY-MM-DD for single calendar day packs
   liveAddedTicks?: number;
 }
 
@@ -357,6 +358,7 @@ export interface DerivContextType {
   setBacktestAppendLive: (enabled: boolean) => void;
   syncBacktestPack: (days: number, symbolOverride?: string) => Promise<BacktestTickPack | null>;
   syncBacktestPackByCount: (count: number, symbolOverride?: string) => Promise<BacktestTickPack | null>;
+  syncBacktestPackByDate: (dateIso: string, symbolOverride?: string) => Promise<BacktestTickPack | null>;
   cancelBacktestSync: () => void;
   clearBacktestPack: () => Promise<void>;
   applyBacktestPatternsToDex: (patterns: DiscoveredPattern[], totalSamples: number) => void;
