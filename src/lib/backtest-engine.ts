@@ -1321,3 +1321,164 @@ export async function runFullBacktestAnalysisAsync(params: {
     },
   };
 }
+
+export interface DailyProfitEntry {
+  dateIso: string; // YYYY-MM-DD (local calendar date)
+  dateLabel: string; // e.g. "19 December 2026"
+  shortDate: string; // e.g. "Dec 19"
+  wins: number;
+  losses: number;
+  realTrades: number;
+  virtualTrades: number;
+  pnl: number;
+  maxStake: number;
+  endingBalance: number;
+}
+
+const MONTH_NAMES_FULL = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+const MONTH_NAMES_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+function toLocalDateIso(epochSec: number): string {
+  const dt = new Date(epochSec * 1000);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatDateIsoLabels(dateIso: string): { dateLabel: string; shortDate: string } {
+  const parts = dateIso.split('-');
+  const y = Number(parts[0]);
+  const mIdx = Math.max(0, Math.min(11, Number(parts[1]) - 1));
+  const d = Number(parts[2]);
+  return {
+    dateLabel: `${d} ${MONTH_NAMES_FULL[mIdx]} ${y}`,
+    shortDate: `${MONTH_NAMES_SHORT[mIdx]} ${d}`,
+  };
+}
+
+/**
+ * Computes day-by-day PnL, win/loss counts, max stake, and closing balance for all
+ * calendar days in the backtest range (sorted newest date first).
+ * Virtual trades are excluded from PnL/W/L so sums match runner.netPnl and runner.balance exactly.
+ */
+export function computeDailyProfitBreakdown(params: {
+  trades: BacktestTradeRecord[];
+  initialBalance: number;
+  startEpoch?: number;
+  endEpoch?: number;
+}): DailyProfitEntry[] {
+  const { trades, initialBalance, startEpoch, endEpoch } = params;
+  const buckets = new Map<
+    string,
+    {
+      wins: number;
+      losses: number;
+      realTrades: number;
+      virtualTrades: number;
+      pnl: number;
+      maxStake: number;
+    }
+  >();
+
+  const ensureBucket = (iso: string) => {
+    let b = buckets.get(iso);
+    if (!b) {
+      b = { wins: 0, losses: 0, realTrades: 0, virtualTrades: 0, pnl: 0, maxStake: 0 };
+      buckets.set(iso, b);
+    }
+    return b;
+  };
+
+  // Pre-seed every calendar day spanned by the loaded tick pack (e.g., all 7d or 30d)
+  if (
+    typeof startEpoch === 'number' &&
+    typeof endEpoch === 'number' &&
+    Number.isFinite(startEpoch) &&
+    Number.isFinite(endEpoch) &&
+    endEpoch >= startEpoch
+  ) {
+    const startDt = new Date(startEpoch * 1000);
+    const cursor = new Date(startDt.getFullYear(), startDt.getMonth(), startDt.getDate(), 12, 0, 0, 0);
+    const endDt = new Date(endEpoch * 1000);
+    const endMidday = new Date(endDt.getFullYear(), endDt.getMonth(), endDt.getDate(), 12, 0, 0, 0);
+    let safety = 0;
+    while (cursor.getTime() <= endMidday.getTime() && safety < 120) {
+      const iso = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
+      ensureBucket(iso);
+      cursor.setDate(cursor.getDate() + 1);
+      safety++;
+    }
+  }
+
+  for (let i = 0; i < trades.length; i++) {
+    const t = trades[i];
+    if (!t || !Number.isFinite(t.epoch) || t.status === 'open') continue;
+    const iso = toLocalDateIso(t.epoch);
+    const b = ensureBucket(iso);
+    if (t.isVirtual) {
+      b.virtualTrades++;
+      continue;
+    }
+    b.realTrades++;
+    if (t.status === 'won') b.wins++;
+    else if (t.status === 'lost') b.losses++;
+    b.pnl += t.profit;
+    if (t.stake > b.maxStake) b.maxStake = t.stake;
+  }
+
+  // Sort chronologically to compute exact cumulative closing balance per day
+  const sortedAsc = Array.from(buckets.keys()).sort();
+  let runningBalance = initialBalance;
+  const ascEntries: DailyProfitEntry[] = [];
+
+  for (let i = 0; i < sortedAsc.length; i++) {
+    const iso = sortedAsc[i];
+    const b = buckets.get(iso)!;
+    const dayPnl = Number(b.pnl.toFixed(2));
+    runningBalance = Number((runningBalance + b.pnl).toFixed(2));
+    const { dateLabel, shortDate } = formatDateIsoLabels(iso);
+    ascEntries.push({
+      dateIso: iso,
+      dateLabel,
+      shortDate,
+      wins: b.wins,
+      losses: b.losses,
+      realTrades: b.realTrades,
+      virtualTrades: b.virtualTrades,
+      pnl: Object.is(dayPnl, -0) ? 0 : dayPnl,
+      maxStake: Number(b.maxStake.toFixed(2)),
+      endingBalance: runningBalance,
+    });
+  }
+
+  // Return newest date first so today / latest date appears at the top
+  return ascEntries.reverse();
+}

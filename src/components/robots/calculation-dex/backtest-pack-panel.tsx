@@ -42,6 +42,7 @@ import {
   type BacktestRunnerState,
   type BacktestStrategyId,
   computeBacktestAiGaps,
+  computeDailyProfitBreakdown,
   createInitialBacktestState,
   runFullBacktestAnalysisAsync,
   stepBacktestRunner,
@@ -239,6 +240,8 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const [isAnalyzingAll, setIsAnalyzingAll] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState<BacktestAnalysisProgress | null>(null);
   const [visibleTradesLimit, setVisibleTradesLimit] = useState(200);
+  const [historyViewMode, setHistoryViewMode] = useState<'trades' | 'daily'>('trades');
+  const [selectedHistoryDate, setSelectedHistoryDate] = useState<string | null>(null);
   const cancelAnalysisRef = useRef(false);
 
   const [optConstraints, setOptConstraints] = useState<OptimizationConstraints>(() => {
@@ -296,6 +299,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       setOptProgress(null);
       setOptSummary(null);
       setVisibleTradesLimit(200);
+      setSelectedHistoryDate(null);
       setRunner(createInitialBacktestState(configRef.current.initialBalance));
     }
   }, [packSignature]);
@@ -459,6 +463,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     setIsAnalyzingAll(false);
     setAnalysisProgress(null);
     setVisibleTradesLimit(200);
+    setSelectedHistoryDate(null);
     setRunner(createInitialBacktestState(configRef.current.initialBalance));
   }, []);
 
@@ -476,6 +481,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     cancelAnalysisRef.current = false;
     setIsAnalyzingAll(true);
     setVisibleTradesLimit(200);
+    setSelectedHistoryDate(null);
     setAnalysisProgress({
       processedTicks: 0,
       totalTicks: activePack.tickCount,
@@ -553,6 +559,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       setIsAnalyzingAll(false);
       setAnalysisProgress(null);
       setVisibleTradesLimit(200);
+      setSelectedHistoryDate(null);
       setConfig(result.config);
       if (mode === 'view_trades' && result.verifiedState) {
         setRunner(result.verifiedState);
@@ -615,6 +622,46 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const precision = getMarketPrecision(backtestPack?.symbol || selectedSymbol);
   const totalTrades = runner.wins + runner.losses;
   const winRate = totalTrades > 0 ? (runner.wins / totalTrades) * 100 : 0;
+
+  const dailyProfits = useMemo(
+    () =>
+      computeDailyProfitBreakdown({
+        trades: runner.trades,
+        initialBalance: config.initialBalance,
+        startEpoch: backtestPack?.startEpoch,
+        endEpoch: backtestPack?.endEpoch,
+      }),
+    [runner.trades, config.initialBalance, backtestPack?.startEpoch, backtestPack?.endEpoch]
+  );
+
+  const dailySummary = useMemo(() => {
+    let greenDays = 0;
+    let redDays = 0;
+    let totalPnl = 0;
+    for (let i = 0; i < dailyProfits.length; i++) {
+      const d = dailyProfits[i];
+      if (d.pnl > 0) greenDays++;
+      else if (d.pnl < 0) redDays++;
+      totalPnl += d.pnl;
+    }
+    const avgDailyPnl = dailyProfits.length > 0 ? totalPnl / dailyProfits.length : 0;
+    return { greenDays, redDays, avgDailyPnl };
+  }, [dailyProfits]);
+
+  const filteredTrades = useMemo(() => {
+    if (!selectedHistoryDate) return runner.trades;
+    return runner.trades.filter((t) => {
+      const dt = new Date(t.epoch * 1000);
+      const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      return iso === selectedHistoryDate;
+    });
+  }, [runner.trades, selectedHistoryDate]);
+
+  const isMultiDayPack = dailyProfits.length > 1;
+  const selectedDayLabel = useMemo(() => {
+    if (!selectedHistoryDate) return null;
+    return dailyProfits.find((d) => d.dateIso === selectedHistoryDate)?.dateLabel ?? selectedHistoryDate;
+  }, [selectedHistoryDate, dailyProfits]);
   const replayPercent =
     backtestPack && backtestPack.tickCount > 0
       ? Math.min(100, (runner.cursor / backtestPack.tickCount) * 100)
@@ -2916,207 +2963,396 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   </div>
                 </div>
 
-                {/* RIGHT COLUMN: Live Backtest Trade History (mirrors TradeHistory) */}
+                {/* RIGHT COLUMN: Live Backtest Trade History + Daily Profits */}
                 <div className="lg:col-span-4 rounded-xl border border-white/10 bg-background/80 overflow-hidden flex flex-col min-h-[420px] max-h-[600px]">
-                  <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between bg-white/5 shrink-0">
-                    <h3 className="font-bold flex items-center gap-1.5 text-xs text-primary uppercase tracking-tight">
-                      <History className="w-3.5 h-3.5" />
-                      Backtest Trade History
+                  <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between gap-2 bg-white/5 shrink-0">
+                    <h3 className="font-bold flex items-center gap-1.5 text-xs text-primary uppercase tracking-tight whitespace-nowrap">
+                      {historyViewMode === 'daily' ? (
+                        <CalendarDays className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <History className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      {historyViewMode === 'daily' ? 'Daily Profits' : 'Backtest Trade History'}
                     </h3>
-                    <span className="text-[11px] font-code tabular-nums text-muted-foreground">
-                      {runner.trades.length} settled
-                      {runner.virtualWins + runner.virtualLosses > 0
-                        ? ` · V:${runner.virtualWins}W/${runner.virtualLosses}L`
-                        : ''}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHistoryViewMode((prev) => (prev === 'daily' ? 'trades' : 'daily'))
+                      }
+                      className={cn(
+                        'inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[10px] font-bold uppercase tracking-tight transition-colors whitespace-nowrap shrink-0',
+                        historyViewMode === 'daily'
+                          ? 'border-primary/40 bg-primary/15 text-primary hover:bg-primary/25'
+                          : 'border-white/10 bg-background/70 text-foreground hover:border-primary/40 hover:text-primary'
+                      )}
+                    >
+                      {historyViewMode === 'daily' ? (
+                        <>
+                          <History className="w-3 h-3 shrink-0" />
+                          View Trades
+                        </>
+                      ) : (
+                        <>
+                          <CalendarDays className="w-3 h-3 shrink-0" />
+                          View Daily Profits
+                        </>
+                      )}
+                    </button>
                   </div>
 
-                  <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/10 bg-background/50 shrink-0">
-                    <div className="p-2 flex flex-col items-center">
-                      <span className="text-[10px] font-bold uppercase text-green-500">Won</span>
-                      <span className="text-xs font-code font-bold tabular-nums text-green-400">
-                        {runner.wins}
-                      </span>
-                    </div>
-                    <div className="p-2 flex flex-col items-center">
-                      <span className="text-[10px] font-bold uppercase text-red-500">Lost</span>
-                      <span className="text-xs font-code font-bold tabular-nums text-red-400">
-                        {runner.losses}
-                      </span>
-                    </div>
-                    <div className="p-2 flex flex-col items-center bg-white/[0.03]">
-                      <span className="text-[10px] font-bold uppercase text-primary">Net</span>
-                      <span
-                        className={cn(
-                          'text-xs font-code font-bold tabular-nums',
-                          runner.netPnl > 0
-                            ? 'text-green-400'
-                            : runner.netPnl < 0
-                            ? 'text-red-400'
-                            : 'text-muted-foreground'
-                        )}
-                      >
-                        {runner.netPnl > 0 ? '+' : ''}
-                        {runner.netPnl.toFixed(2)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/10 bg-white/[0.02] shrink-0">
-                    <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
-                      <span className="text-[9px] font-bold uppercase text-amber-400 tracking-tight leading-none mb-0.5">
-                        Max Stake
-                      </span>
-                      <span className="text-xs font-code font-bold tabular-nums text-foreground">
-                        ${runner.maxStake.toFixed(2)}
-                      </span>
-                    </div>
-                    <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
-                      <span className="text-[9px] font-bold uppercase text-red-400 tracking-tight leading-none mb-0.5">
-                        Max Consec.
-                      </span>
-                      <span className="text-xs font-code font-bold tabular-nums text-red-400">
-                        {runner.maxConsecutiveLosses}
-                      </span>
-                    </div>
-                    <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
-                      <span className="text-[9px] font-bold uppercase text-red-400 tracking-tight leading-none mb-0.5">
-                        Loss Amt
-                      </span>
-                      <span className="text-xs font-code font-bold tabular-nums text-red-400">
-                        {runner.maxConsecutiveLossAmount > 0
-                          ? `-$${runner.maxConsecutiveLossAmount.toFixed(2)}`
-                          : '$0.00'}
-                      </span>
-                    </div>
-                  </div>
-
-                  {runner.openTrade && (
-                    <div className="px-3 py-1.5 border-b border-white/10 bg-primary/10 flex items-center justify-between text-xs shrink-0">
-                      <span className="font-semibold text-primary">
-                        OPEN · {formatTradeType(runner.openTrade.type, runner.openTrade.barrier)}
-                        {runner.openTrade.isVirtual ? ' · VIRT' : ''}
-                        {runner.openTrade.isHunter ? ' · HNT' : ''}
-                      </span>
-                      <span className="font-code tabular-nums text-foreground font-bold">
-                        Digit {runner.openTrade.entryDigit} · ${runner.openTrade.stake.toFixed(2)}
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="flex-1 overflow-y-auto">
-                    <Table>
-                      <TableHeader className="bg-background/95 sticky top-0 z-10 border-b border-white/10">
-                        <TableRow className="hover:bg-transparent border-white/5 h-8">
-                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5">
-                            Time
-                          </TableHead>
-                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2">
-                            Type
-                          </TableHead>
-                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2 text-center">
-                            Digits
-                          </TableHead>
-                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2 text-right">
-                            Stake
-                          </TableHead>
-                          <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5 text-right">
-                            P/L
-                          </TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {runner.trades.length === 0 ? (
-                          <TableRow className="border-none">
-                            <TableCell
-                              colSpan={5}
-                              className="text-center py-16 text-xs text-muted-foreground"
-                            >
-                              Awaiting first trade trigger...
-                            </TableCell>
-                          </TableRow>
-                        ) : (
-                          runner.trades.slice(0, visibleTradesLimit).map((trade) => (
-                            <TableRow
-                              key={trade.id}
-                              className="hover:bg-white/5 border-white/5 last:border-0 h-9"
-                            >
-                              <TableCell className="py-1 px-2.5 font-code tabular-nums text-[11px] text-muted-foreground">
-                                {format(trade.epoch * 1000, 'HH:mm:ss')}
-                              </TableCell>
-                              <TableCell className="py-1 px-2">
-                                <div className="flex flex-col leading-tight">
-                                  <span
-                                    className={cn(
-                                      'text-[11px] font-bold uppercase',
-                                      trade.type === 'even' || trade.type === 'over'
-                                        ? 'text-green-400'
-                                        : trade.type === 'match'
-                                        ? 'text-primary'
-                                        : 'text-red-400'
-                                    )}
-                                  >
-                                    {formatTradeType(trade.type, trade.barrier)}
-                                  </span>
-                                  {(trade.isVirtual || trade.isHunter || trade.martingaleLevel > 0) && (
-                                    <span className="text-[9px] font-code text-muted-foreground">
-                                      {trade.isVirtual ? 'VIRT ' : ''}
-                                      {trade.isHunter ? 'HNT ' : ''}
-                                      {trade.martingaleLevel > 0 ? `M${trade.martingaleLevel}` : ''}
-                                    </span>
-                                  )}
-                                </div>
-                              </TableCell>
-                              <TableCell className="py-1 px-2 text-center font-code tabular-nums text-[11px] text-foreground">
-                                {trade.entryDigit} → {trade.exitDigit ?? '…'}
-                              </TableCell>
-                              <TableCell className="py-1 px-2 text-right font-code tabular-nums text-[11px] text-foreground">
-                                {trade.stake.toFixed(2)}
-                              </TableCell>
-                              <TableCell className="py-1 px-2.5 text-right font-code tabular-nums text-[11px] font-bold">
-                                <span
-                                  className={cn(
-                                    trade.status === 'won'
-                                      ? trade.isVirtual
-                                        ? 'text-green-400/50'
-                                        : 'text-green-400'
-                                      : trade.isVirtual
-                                      ? 'text-red-400/50'
-                                      : 'text-red-400'
-                                  )}
-                                >
-                                  {trade.profit > 0 ? '+' : ''}
-                                  {trade.profit.toFixed(2)}
-                                </span>
-                              </TableCell>
-                            </TableRow>
-                          ))
-                        )}
-                      </TableBody>
-                    </Table>
-                    {runner.trades.length > visibleTradesLimit && (
-                      <div className="p-2.5 border-t border-white/10 bg-background/80 flex items-center justify-center gap-2">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setVisibleTradesLimit((prev) => prev + 500)}
-                          className="h-7 px-3 text-[11px] font-semibold"
-                        >
-                          Load +500 ({(runner.trades.length - visibleTradesLimit).toLocaleString()} more)
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setVisibleTradesLimit(runner.trades.length)}
-                          className="h-7 px-2.5 text-[11px] font-semibold text-primary"
-                        >
-                          Show All ({runner.trades.length.toLocaleString()})
-                        </Button>
+                  {historyViewMode === 'daily' ? (
+                    <>
+                      <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/10 bg-background/50 shrink-0">
+                        <div className="p-2 flex flex-col items-center">
+                          <span className="text-[10px] font-bold uppercase text-green-500">
+                            Profit Days
+                          </span>
+                          <span className="text-xs font-code font-bold tabular-nums text-green-400">
+                            {dailySummary.greenDays}
+                          </span>
+                        </div>
+                        <div className="p-2 flex flex-col items-center">
+                          <span className="text-[10px] font-bold uppercase text-red-500">
+                            Loss Days
+                          </span>
+                          <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                            {dailySummary.redDays}
+                          </span>
+                        </div>
+                        <div className="p-2 flex flex-col items-center bg-white/[0.03]">
+                          <span className="text-[10px] font-bold uppercase text-primary">
+                            Avg / Day
+                          </span>
+                          <span
+                            className={cn(
+                              'text-xs font-code font-bold tabular-nums',
+                              dailySummary.avgDailyPnl > 0
+                                ? 'text-green-400'
+                                : dailySummary.avgDailyPnl < 0
+                                ? 'text-red-400'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {dailySummary.avgDailyPnl > 0 ? '+' : ''}
+                            {dailySummary.avgDailyPnl.toFixed(2)}
+                          </span>
+                        </div>
                       </div>
-                    )}
-                  </div>
+
+                      <div className="px-3 py-1.5 border-b border-white/10 bg-white/[0.02] flex items-center justify-between text-[11px] font-code tabular-nums shrink-0">
+                        <span className="text-muted-foreground">
+                          {dailyProfits.length} {dailyProfits.length === 1 ? 'day' : 'days'} · Net{' '}
+                          <span
+                            className={cn(
+                              'font-bold',
+                              runner.netPnl > 0
+                                ? 'text-green-400'
+                                : runner.netPnl < 0
+                                ? 'text-red-400'
+                                : 'text-foreground'
+                            )}
+                          >
+                            {runner.netPnl > 0 ? '+' : ''}${runner.netPnl.toFixed(2)}
+                          </span>
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">
+                          Tap day to view trades
+                        </span>
+                      </div>
+
+                      <div className="flex-1 overflow-y-auto">
+                        <Table>
+                          <TableHeader className="bg-background/95 sticky top-0 z-10 border-b border-white/10">
+                            <TableRow className="hover:bg-transparent border-white/5 h-8">
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5">
+                                Date
+                              </TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2 text-right">
+                                Close Bal
+                              </TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5 text-right">
+                                PnL
+                              </TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {dailyProfits.length === 0 ? (
+                              <TableRow className="border-none">
+                                <TableCell
+                                  colSpan={3}
+                                  className="text-center py-16 text-xs text-muted-foreground"
+                                >
+                                  Run Replay or Analyze All to see daily profits.
+                                </TableCell>
+                              </TableRow>
+                            ) : (
+                              dailyProfits.map((day) => (
+                                <TableRow
+                                  key={day.dateIso}
+                                  onClick={() => {
+                                    setSelectedHistoryDate(day.dateIso);
+                                    setVisibleTradesLimit(200);
+                                    setHistoryViewMode('trades');
+                                  }}
+                                  title={`Click to view trades on ${day.dateLabel}`}
+                                  className="hover:bg-white/5 border-white/5 last:border-0 cursor-pointer"
+                                >
+                                  <TableCell className="py-2 px-2.5">
+                                    <div className="flex flex-col leading-tight">
+                                      <span className="text-xs font-semibold text-foreground">
+                                        {day.dateLabel}
+                                      </span>
+                                      <span className="text-[10px] font-code tabular-nums text-muted-foreground mt-0.5">
+                                        {day.realTrades === 0
+                                          ? 'No real trades'
+                                          : `${day.wins}W · ${day.losses}L${day.maxStake > 0 ? ` · Max $${day.maxStake.toFixed(2)}` : ''}`}
+                                      </span>
+                                    </div>
+                                  </TableCell>
+                                  <TableCell className="py-2 px-2 text-right font-code tabular-nums text-[11px] text-foreground">
+                                    ${day.endingBalance.toFixed(2)}
+                                  </TableCell>
+                                  <TableCell className="py-2 px-2.5 text-right font-code tabular-nums text-xs font-bold">
+                                    <span
+                                      className={cn(
+                                        day.pnl > 0
+                                          ? 'text-green-400'
+                                          : day.pnl < 0
+                                          ? 'text-red-400'
+                                          : 'text-muted-foreground'
+                                      )}
+                                    >
+                                      {day.pnl > 0 ? '+' : day.pnl < 0 ? '-' : ''}$
+                                      {Math.abs(day.pnl).toFixed(2)}
+                                    </span>
+                                  </TableCell>
+                                </TableRow>
+                              ))
+                            )}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/10 bg-background/50 shrink-0">
+                        <div className="p-2 flex flex-col items-center">
+                          <span className="text-[10px] font-bold uppercase text-green-500">Won</span>
+                          <span className="text-xs font-code font-bold tabular-nums text-green-400">
+                            {runner.wins}
+                          </span>
+                        </div>
+                        <div className="p-2 flex flex-col items-center">
+                          <span className="text-[10px] font-bold uppercase text-red-500">Lost</span>
+                          <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                            {runner.losses}
+                          </span>
+                        </div>
+                        <div className="p-2 flex flex-col items-center bg-white/[0.03]">
+                          <span className="text-[10px] font-bold uppercase text-primary">Net</span>
+                          <span
+                            className={cn(
+                              'text-xs font-code font-bold tabular-nums',
+                              runner.netPnl > 0
+                                ? 'text-green-400'
+                                : runner.netPnl < 0
+                                ? 'text-red-400'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {runner.netPnl > 0 ? '+' : ''}
+                            {runner.netPnl.toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/10 bg-white/[0.02] shrink-0">
+                        <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
+                          <span className="text-[9px] font-bold uppercase text-amber-400 tracking-tight leading-none mb-0.5">
+                            Max Stake
+                          </span>
+                          <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                            ${runner.maxStake.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
+                          <span className="text-[9px] font-bold uppercase text-red-400 tracking-tight leading-none mb-0.5">
+                            Max Consec.
+                          </span>
+                          <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                            {runner.maxConsecutiveLosses}
+                          </span>
+                        </div>
+                        <div className="px-2 py-1.5 flex flex-col items-center justify-center text-center">
+                          <span className="text-[9px] font-bold uppercase text-red-400 tracking-tight leading-none mb-0.5">
+                            Loss Amt
+                          </span>
+                          <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                            {runner.maxConsecutiveLossAmount > 0
+                              ? `-$${runner.maxConsecutiveLossAmount.toFixed(2)}`
+                              : '$0.00'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {selectedHistoryDate && (
+                        <div className="px-3 py-1.5 border-b border-white/10 bg-primary/10 flex items-center justify-between text-[11px] shrink-0">
+                          <span className="font-semibold text-primary">
+                            Showing {selectedDayLabel} ({filteredTrades.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedHistoryDate(null);
+                              setVisibleTradesLimit(200);
+                            }}
+                            className="inline-flex items-center gap-0.5 text-[10px] font-bold uppercase text-foreground hover:text-primary"
+                          >
+                            Clear
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+
+                      {runner.openTrade && (
+                        <div className="px-3 py-1.5 border-b border-white/10 bg-primary/10 flex items-center justify-between text-xs shrink-0">
+                          <span className="font-semibold text-primary">
+                            OPEN · {formatTradeType(runner.openTrade.type, runner.openTrade.barrier)}
+                            {runner.openTrade.isVirtual ? ' · VIRT' : ''}
+                            {runner.openTrade.isHunter ? ' · HNT' : ''}
+                          </span>
+                          <span className="font-code tabular-nums text-foreground font-bold">
+                            Digit {runner.openTrade.entryDigit} · ${runner.openTrade.stake.toFixed(2)}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="flex-1 overflow-y-auto">
+                        <Table>
+                          <TableHeader className="bg-background/95 sticky top-0 z-10 border-b border-white/10">
+                            <TableRow className="hover:bg-transparent border-white/5 h-8">
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5">
+                                Time
+                              </TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2">
+                                Type
+                              </TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2 text-center">
+                                Digits
+                              </TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2 text-right">
+                                Stake
+                              </TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase h-8 px-2.5 text-right">
+                                P/L
+                              </TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {filteredTrades.length === 0 ? (
+                              <TableRow className="border-none">
+                                <TableCell
+                                  colSpan={5}
+                                  className="text-center py-16 text-xs text-muted-foreground"
+                                >
+                                  {selectedHistoryDate
+                                    ? `No trades on ${selectedDayLabel}.`
+                                    : 'Awaiting first trade trigger...'}
+                                </TableCell>
+                              </TableRow>
+                            ) : (
+                              filteredTrades.slice(0, visibleTradesLimit).map((trade) => (
+                                <TableRow
+                                  key={trade.id}
+                                  className="hover:bg-white/5 border-white/5 last:border-0 h-9"
+                                >
+                                  <TableCell className="py-1 px-2.5 font-code tabular-nums text-[11px] text-muted-foreground">
+                                    {isMultiDayPack ? (
+                                      <div className="flex flex-col leading-tight">
+                                        <span className="text-[9px] text-muted-foreground/80">
+                                          {format(trade.epoch * 1000, 'MMM d')}
+                                        </span>
+                                        <span>{format(trade.epoch * 1000, 'HH:mm:ss')}</span>
+                                      </div>
+                                    ) : (
+                                      format(trade.epoch * 1000, 'HH:mm:ss')
+                                    )}
+                                  </TableCell>
+                                  <TableCell className="py-1 px-2">
+                                    <div className="flex flex-col leading-tight">
+                                      <span
+                                        className={cn(
+                                          'text-[11px] font-bold uppercase',
+                                          trade.type === 'even' || trade.type === 'over'
+                                            ? 'text-green-400'
+                                            : trade.type === 'match'
+                                            ? 'text-primary'
+                                            : 'text-red-400'
+                                        )}
+                                      >
+                                        {formatTradeType(trade.type, trade.barrier)}
+                                      </span>
+                                      {(trade.isVirtual || trade.isHunter || trade.martingaleLevel > 0) && (
+                                        <span className="text-[9px] font-code text-muted-foreground">
+                                          {trade.isVirtual ? 'VIRT ' : ''}
+                                          {trade.isHunter ? 'HNT ' : ''}
+                                          {trade.martingaleLevel > 0 ? `M${trade.martingaleLevel}` : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </TableCell>
+                                  <TableCell className="py-1 px-2 text-center font-code tabular-nums text-[11px] text-foreground">
+                                    {trade.entryDigit} → {trade.exitDigit ?? '…'}
+                                  </TableCell>
+                                  <TableCell className="py-1 px-2 text-right font-code tabular-nums text-[11px] text-foreground">
+                                    {trade.stake.toFixed(2)}
+                                  </TableCell>
+                                  <TableCell className="py-1 px-2.5 text-right font-code tabular-nums text-[11px] font-bold">
+                                    <span
+                                      className={cn(
+                                        trade.status === 'won'
+                                          ? trade.isVirtual
+                                            ? 'text-green-400/50'
+                                            : 'text-green-400'
+                                          : trade.isVirtual
+                                          ? 'text-red-400/50'
+                                          : 'text-red-400'
+                                      )}
+                                    >
+                                      {trade.profit > 0 ? '+' : ''}
+                                      {trade.profit.toFixed(2)}
+                                    </span>
+                                  </TableCell>
+                                </TableRow>
+                              ))
+                            )}
+                          </TableBody>
+                        </Table>
+                        {filteredTrades.length > visibleTradesLimit && (
+                          <div className="p-2.5 border-t border-white/10 bg-background/80 flex items-center justify-center gap-2">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setVisibleTradesLimit((prev) => prev + 500)}
+                              className="h-7 px-3 text-[11px] font-semibold"
+                            >
+                              Load +500 ({(filteredTrades.length - visibleTradesLimit).toLocaleString()} more)
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setVisibleTradesLimit(filteredTrades.length)}
+                              className="h-7 px-2.5 text-[11px] font-semibold text-primary"
+                            >
+                              Show All ({filteredTrades.length.toLocaleString()})
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
                 </>
