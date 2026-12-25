@@ -184,6 +184,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const pendingSettlementTickRef = useRef<Tick | null>(null);
   const pendingSettlementTimerRef = useRef<NodeJS.Timeout | null>(null);
   const lastWsBalanceAtRef = useRef<number>(0);
+  const wsBalanceSeqRef = useRef<number>(0);
+  const lastSettlementWsSeqRef = useRef<number>(0);
   const backendSyncedSignaturesRef = useRef<Set<string>>(new Set());
   const pendingBacktestRequestsRef = useRef<Map<number, {
     resolve: (data: any) => void;
@@ -528,6 +530,30 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     balanceRef.current = authState.balance || 0;
   }, [authState.balance]);
+
+  const applySyncedBalance = useCallback((nextBalance: number, opts?: { currency?: string; fromWs?: boolean }) => {
+    const safe = Math.round(((Number.isFinite(nextBalance) ? nextBalance : 0) + Number.EPSILON) * 100) / 100;
+    balanceRef.current = safe;
+    if (opts?.fromWs) {
+      lastWsBalanceAtRef.current = Date.now();
+      wsBalanceSeqRef.current += 1;
+    }
+    setAuthState((prev) => {
+      const nextAccounts = prev.accounts.map((acc, idx) =>
+        idx === prev.activeAccountIndex
+          ? { ...acc, balance: safe, ...(opts?.currency ? { currency: opts.currency } : {}) }
+          : acc
+      );
+      const nextAuth: AuthState = {
+        ...prev,
+        balance: safe,
+        ...(opts?.currency ? { currency: opts.currency } : {}),
+        accounts: nextAccounts,
+      };
+      authStateRef.current = nextAuth;
+      return nextAuth;
+    });
+  }, []);
 
   useEffect(() => {
     authStateRef.current = authState;
@@ -903,20 +929,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Only adjust local balance if a fresh WebSocket balance push hasn't arrived in the last 3s
-      if (Math.abs(profitDiff) > 0.005 && Date.now() - lastWsBalanceAtRef.current > 3000) {
-        const adjusted = Math.round(((balanceRef.current || 0) + profitDiff + Number.EPSILON) * 100) / 100;
-        balanceRef.current = adjusted;
-        setAuthState((prev) => ({
-          ...prev,
-          balance: adjusted,
-          accounts: prev.accounts.map((acc, idx) =>
-            idx === prev.activeAccountIndex ? { ...acc, balance: adjusted } : acc
-          ),
-        }));
+      // Adjust local balance if Deriv corrected the profit before a fresh post-settlement WS balance arrived
+      if (Math.abs(profitDiff) > 0.005 && wsBalanceSeqRef.current <= lastSettlementWsSeqRef.current) {
+        applySyncedBalance((balanceRef.current || 0) + profitDiff);
       }
     }
-  }, [upsertPayoutChecklistEntry]);
+  }, [upsertPayoutChecklistEntry, applySyncedBalance]);
 
   const getContractYield = useCallback((type: string, barrier?: number | string): number => {
     const sym = selectedSymbolRef.current || 'R_10';
@@ -1163,14 +1181,25 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     let totalBatchProfit = 0;
     let totalBatchStake = 0;
     let anyWon = false;
-    let newBalance = balanceRef.current || 0;
+    // Anchor real-trade settlement balance to preTradeBalance captured before the buy executed
+    // so newBalance = preTradeBalance + exact totalBatchProfit (impossible to double-count or miss stake).
+    const firstRealTrade = pendingTrades.find((t) => !t.is_virtual_trade);
+    const firstRealMeta =
+      firstRealTrade?.contract_id !== undefined && firstRealTrade?.contract_id !== null
+        ? pendingContractMetaRef.current[String(firstRealTrade.contract_id)]
+        : undefined;
+    const baseBalanceForBatch =
+      firstRealMeta && Number.isFinite(firstRealMeta.preTradeBalance)
+        ? firstRealMeta.preTradeBalance
+        : (balanceRef.current || 0);
+    let newBalance = baseBalanceForBatch;
     const activeSym = selectedSymbolRef.current;
     let hasUnsyncedRealTrade = false;
 
     const results = pendingTrades.map(trade => {
       if (trade.is_virtual_trade) {
         const syncedRatio = getContractYield(trade.type, trade.barrier);
-        const result = settleSimulatedTrade(trade, tick.quote, newBalance, activeSym, syncedRatio);
+        const result = settleSimulatedTrade(trade, tick.quote, newBalance, activeSym, syncedRatio, false);
         if (result.won) anyWon = true;
         return {
           id: trade.id,
@@ -1187,9 +1216,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         if (derivSettled.won) anyWon = true;
         totalBatchProfit += derivSettled.profit;
         totalBatchStake += derivSettled.stake || trade.stake;
-        if (derivSettled.won) {
-          newBalance = Math.round((newBalance + trade.stake + derivSettled.profit + Number.EPSILON) * 100) / 100;
-        }
+        newBalance = Math.round((newBalance + derivSettled.profit + Number.EPSILON) * 100) / 100;
 
         const settledRatio = derivSettled.won
           ? calcPayoutRatioFromSettlement(derivSettled.stake || trade.stake, derivSettled.profit, derivSettled.payout)
@@ -1231,7 +1258,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         hasUnsyncedRealTrade = true;
       }
       const syncedRatio = getContractYield(trade.type, trade.barrier);
-      const result = settleSimulatedTrade(trade, tick.quote, newBalance, activeSym, syncedRatio);
+      const result = settleSimulatedTrade(trade, tick.quote, newBalance, activeSym, syncedRatio, false);
       if (result.won) anyWon = true;
       totalBatchProfit += result.profit;
       totalBatchStake += trade.stake;
@@ -1483,6 +1510,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           accounts: updatedAccounts,
           balance: newBalance,
         };
+        balanceRef.current = newBalance;
+        authStateRef.current = updatedAuth;
         setAuthState(updatedAuth);
 
         const nextTotalPnl: TotalPnlState = {
@@ -1553,13 +1582,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           setDexHunterCount(0);
           pendingTradesRef.current = [];
           setIsAutoTrading(false);
-          setAuthState(prev => ({
-            ...prev,
-            balance: newBalance,
-            accounts: prev.accounts.map((acc, idx) =>
-              idx === prev.activeAccountIndex ? { ...acc, balance: newBalance } : acc
-            ),
-          }));
+          applySyncedBalance(newBalance);
 
           setTerminalMessage(
             hitTp
@@ -1753,13 +1776,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           setConsecutiveVirtualLosses(0);
           pendingTradesRef.current = [];
           setIsAutoTrading(false);
-          setAuthState(prev => ({
-            ...prev,
-            balance: newBalance,
-            accounts: prev.accounts.map((acc, idx) =>
-              idx === prev.activeAccountIndex ? { ...acc, balance: newBalance } : acc
-            ),
-          }));
+          applySyncedBalance(newBalance);
 
           setTerminalMessage({
             type: 'sl',
@@ -1834,14 +1851,24 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         isLastTradeHunterRef.current = false;
       }
 
-      if (Date.now() - lastWsBalanceAtRef.current > 1500) {
-        setAuthState(prev => ({ ...prev, balance: newBalance }));
+      lastSettlementWsSeqRef.current = wsBalanceSeqRef.current;
+      applySyncedBalance(newBalance);
+
+      // Verify local settled balance against Deriv's authoritative live balance shortly after settlement
+      if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+        setTimeout(() => {
+          if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+            try {
+              ws.current.send(JSON.stringify({ balance: 1 }));
+            } catch {}
+          }
+        }, 1200);
       }
     }
 
     pendingTradesRef.current = [];
     setIsAutoTrading(false);
-  }, [getContractYield, isContractPayoutFixed, upsertPayoutChecklistEntry]);
+  }, [getContractYield, isContractPayoutFixed, upsertPayoutChecklistEntry, applySyncedBalance]);
 
   const handleSelfSettlementRef = useRef(handleSelfSettlement);
   useEffect(() => {
@@ -2366,16 +2393,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (data.msg_type === 'balance') {
-          lastWsBalanceAtRef.current = Date.now();
-          balanceRef.current = Number(data.balance.balance) || 0;
-          setAuthState(prev => ({
-            ...prev,
-            balance: data.balance.balance,
+          applySyncedBalance(Number(data.balance.balance) || 0, {
             currency: data.balance.currency,
-            accounts: prev.accounts.map((acc, idx) =>
-              idx === prev.activeAccountIndex ? { ...acc, balance: data.balance.balance, currency: data.balance.currency } : acc
-            ),
-          }));
+            fromWs: true,
+          });
           setIsAuthorizing(false);
         }
       };
@@ -3889,6 +3910,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     const account = authState.accounts[authState.activeAccountIndex];
     if (!account || isUnloadingRef.current || !isConnectedRef.current) return null;
 
+    const buyStartedWsSeq = wsBalanceSeqRef.current;
+    const preTradeBalanceSnapshot = balanceRef.current || 0;
+
     const contractTypeUpper = `DIGIT${params.type.toUpperCase()}`;
     const tradeCurrency = authState.currency || account.currency || 'USD';
     const tradeStakeFixed = stake.toFixed(2);
@@ -4192,10 +4216,18 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
             contractType,
             barrier: params.barrier,
             stake: actualStake,
-            preTradeBalance: balanceRef.current || 0,
+            preTradeBalance: preTradeBalanceSnapshot,
             placedAt: Date.now(),
           };
+        }
 
+        // Immediately reflect the opened stake in balance if Deriv's WS balance push hasn't arrived yet
+        if (wsBalanceSeqRef.current === buyStartedWsSeq) {
+          applySyncedBalance(Math.max(0, (balanceRef.current || 0) - actualStake));
+        }
+
+        if (cid !== undefined && cid !== null) {
+          const cidStr = String(cid);
           // Only check Deriv contract settlement during the first 1-2 calibration trades
           if (!payoutFixedNow && ws.current && ws.current.readyState === WebSocket.OPEN) {
             try {
@@ -4243,7 +4275,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       toast({ variant: "destructive", title: "Execution Fault", description });
       return null;
     }
-  }, [executionSettings.stake, executionSettings.martingale, executionSettings.isAutoMartingaleEnabled, currentMartingaleLevel, authState.accounts, authState.activeAccountIndex, authState.currency, selectedSymbol, currentTicks, isHuntingInReal, isVirtualShifted, getSessionToken, getContractYield, isContractPayoutFixed, upsertPayoutChecklistEntry, syncChecklistToBackend]);
+  }, [executionSettings.stake, executionSettings.martingale, executionSettings.isAutoMartingaleEnabled, currentMartingaleLevel, authState.accounts, authState.activeAccountIndex, authState.currency, selectedSymbol, currentTicks, isHuntingInReal, isVirtualShifted, getSessionToken, getContractYield, isContractPayoutFixed, upsertPayoutChecklistEntry, syncChecklistToBackend, applySyncedBalance]);
 
   useEffect(() => {
     if (!isMonitoringDex) {

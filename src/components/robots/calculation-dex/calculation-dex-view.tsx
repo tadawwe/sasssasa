@@ -1,4 +1,3 @@
-
 "use client";
 
 import React from 'react';
@@ -8,21 +7,15 @@ import { TradeHistory } from '@/components/dashboard/trade-history';
 
 export function CalculationDexView() {
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 md:gap-6 items-start">
-      {/* LEFT: Top 10 High-Confidence Patterns */}
-      <div className="lg:col-span-3 flex flex-col">
-         <AnalysisResults />
-      </div>
+    <div className="space-y-4">
+      {/* Top 3 Targets Horizontal Cards on Top */}
+      <AnalysisResults />
 
-      {/* CENTER: Neural Discovery Engine Controls */}
-      <div className="lg:col-span-6 space-y-4 md:space-y-6">
-         <CalculationDexControls />
-      </div>
+      {/* Discovery Controls */}
+      <CalculationDexControls />
 
-      {/* RIGHT: Trade History Pulse */}
-      <div className="lg:col-span-3 flex flex-col h-full overflow-hidden">
-         <TradeHistory className="flex-1" />
-      </div>
+      {/* Trade History below */}
+      <TradeHistory className="w-full" />
     </div>
   );
 }

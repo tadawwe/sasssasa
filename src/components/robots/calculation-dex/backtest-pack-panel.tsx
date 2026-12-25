@@ -588,6 +588,16 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
 
   const updateConfig = useCallback(<K extends keyof BacktestConfig>(key: K, value: BacktestConfig[K]) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
+    if (key === 'initialBalance') {
+      const nextBal = Number(value);
+      if (Number.isFinite(nextBal) && nextBal >= 0) {
+        setRunner((prev) =>
+          prev.cursor === 0 && prev.trades.length === 0
+            ? { ...prev, balance: nextBal }
+            : prev
+        );
+      }
+    }
   }, []);
 
   const handleStrategyChange = useCallback(

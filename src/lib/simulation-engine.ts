@@ -142,7 +142,8 @@ export function settleSimulatedTrade(
   exitQuote: number,
   currentBalance: number,
   symbol: string,
-  payoutRatioOverride?: number
+  payoutRatioOverride?: number,
+  stakeAlreadyDeducted = true
 ): SimulationResult {
   let won = false;
   const contract = trade.contract_type;
@@ -160,14 +161,14 @@ export function settleSimulatedTrade(
     ? calculateSimulationProfit(trade.stake, trade.type, trade.dynamic_payout, trade.barrier, payoutRatioOverride)
     : -Math.round((trade.stake + Number.EPSILON) * 100) / 100;
 
-  let newBalance = currentBalance;
-  if (won) {
-    newBalance = currentBalance + trade.stake + profit;
-  }
+  const roundedProfit = Math.round((profit + Number.EPSILON) * 100) / 100;
+  const newBalance = stakeAlreadyDeducted
+    ? (won ? currentBalance + trade.stake + roundedProfit : currentBalance)
+    : currentBalance + roundedProfit;
 
   return {
     won,
-    profit: Math.round((profit + Number.EPSILON) * 100) / 100,
+    profit: roundedProfit,
     newBalance: Math.round((newBalance + Number.EPSILON) * 100) / 100,
     exitDigit: lastDigit
   };
